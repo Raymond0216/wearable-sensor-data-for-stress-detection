@@ -1,0 +1,197 @@
+[
+ {
+  "test": 2,
+  "val": [
+   8,
+   11
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9392152780920486,
+  "temperature": 1.4533237807975719
+ },
+ {
+  "test": 3,
+  "val": [
+   11,
+   13
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.8453338002129871,
+  "temperature": 1.140363649467467
+ },
+ {
+  "test": 4,
+  "val": [
+   3,
+   9
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9247039935781658,
+  "temperature": 1.431970290165227
+ },
+ {
+  "test": 5,
+  "val": [
+   7,
+   8
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.8416042750981101,
+  "temperature": 2.487472904574107
+ },
+ {
+  "test": 6,
+  "val": [
+   8,
+   15
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.05
+  },
+  "val_macro_f1": 0.9353585735887457,
+  "temperature": 1.3841883177744936
+ },
+ {
+  "test": 7,
+  "val": [
+   2,
+   5
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.05
+  },
+  "val_macro_f1": 0.9530875698695769,
+  "temperature": 0.9780493272941003
+ },
+ {
+  "test": 8,
+  "val": [
+   14,
+   16
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.7451068938790308,
+  "temperature": 2.9520377525680144
+ },
+ {
+  "test": 9,
+  "val": [
+   5,
+   11
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9725256047836692,
+  "temperature": 0.9397145221643031
+ },
+ {
+  "test": 10,
+  "val": [
+   3,
+   11
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9263135926538344,
+  "temperature": 1.4704949733903152
+ },
+ {
+  "test": 11,
+  "val": [
+   5,
+   9
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9617859601148578,
+  "temperature": 1.126329115372991
+ },
+ {
+  "test": 13,
+  "val": [
+   6,
+   16
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9485630694022664,
+  "temperature": 0.8457585326824333
+ },
+ {
+  "test": 14,
+  "val": [
+   10,
+   15
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.05
+  },
+  "val_macro_f1": 0.9289560020692096,
+  "temperature": 1.3925058246156157
+ },
+ {
+  "test": 15,
+  "val": [
+   11,
+   16
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9628028404344193,
+  "temperature": 0.8799845886151674
+ },
+ {
+  "test": 16,
+  "val": [
+   10,
+   14
+  ],
+  "params": {
+   "max_depth": 5,
+   "learning_rate": 0.05
+  },
+  "val_macro_f1": 0.8603388199618025,
+  "temperature": 1.681918240057206
+ },
+ {
+  "test": 17,
+  "val": [
+   4,
+   13
+  ],
+  "params": {
+   "max_depth": 3,
+   "learning_rate": 0.1
+  },
+  "val_macro_f1": 0.9794719921218792,
+  "temperature": 0.3426504093813326
+ }
+]

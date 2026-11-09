@@ -1,0 +1,228 @@
+"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer encoder) on raw 32 Hz signals, LOSO-CV."""
+import copy
+import json
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as Fnn
+from sklearn.metrics import f1_score
+
+from . import config as C
+from . import evaluation as E
+from . import preprocessing as P
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+# --------------------------------------------------------------------------- #
+# Architectures
+# --------------------------------------------------------------------------- #
+def conv_block(c_in, c_out, k, pool, dropout=0.1):
+    return nn.Sequential(nn.Conv1d(c_in, c_out, k, padding=k // 2), nn.BatchNorm1d(c_out),
+                         nn.ReLU(), nn.MaxPool1d(pool), nn.Dropout(dropout))
+
+
+class CNNBiLSTM(nn.Module):
+    """Conv layers learn local cross-channel patterns; a BiLSTM models their evolution."""
+
+    def __init__(self, c_in, n_classes, dropout=0.3, hidden=64):
+        super().__init__()
+        self.cnn = nn.Sequential(conv_block(c_in, 32, 7, 4), conv_block(32, 64, 7, 4),
+                                 conv_block(64, 64, 5, 2))                  # 1920 -> 60 steps
+        self.lstm = nn.LSTM(64, hidden, batch_first=True, bidirectional=True)
+        self.attn = nn.Linear(2 * hidden, 1)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(2 * hidden, n_classes))
+
+    def forward(self, x):
+        h, _ = self.lstm(self.cnn(x).transpose(1, 2))
+        w = torch.softmax(self.attn(h), dim=1)
+        return self.head((w * h).sum(1))
+
+
+class TemporalBlock(nn.Module):
+    def __init__(self, c_in, c_out, k, dilation, dropout):
+        super().__init__()
+        pad = dilation * (k - 1) // 2
+        self.net = nn.Sequential(
+            nn.Conv1d(c_in, c_out, k, padding=pad, dilation=dilation), nn.BatchNorm1d(c_out),
+            nn.ReLU(), nn.Dropout(dropout),
+            nn.Conv1d(c_out, c_out, k, padding=pad, dilation=dilation), nn.BatchNorm1d(c_out),
+            nn.ReLU(), nn.Dropout(dropout))
+        self.res = nn.Conv1d(c_in, c_out, 1) if c_in != c_out else nn.Identity()
+
+    def forward(self, x):
+        return Fnn.relu(self.net(x) + self.res(x))
+
+
+class TCN(nn.Module):
+    """Dilated residual convolutions; receptive field covers the full 60 s window."""
+
+    def __init__(self, c_in, n_classes, dropout=0.3, width=64, k=5, dilations=(1, 2, 4, 8, 16, 32)):
+        super().__init__()
+        self.stem = nn.Sequential(nn.Conv1d(c_in, width, 8, stride=4, padding=2),
+                                  nn.BatchNorm1d(width), nn.ReLU())           # 1920 -> 480 steps
+        self.blocks = nn.Sequential(*[TemporalBlock(width, width, k, d, 0.1) for d in dilations])
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(width, n_classes))
+
+    def forward(self, x):
+        return self.head(self.blocks(self.stem(x)).mean(-1))
+
+
+class TransformerEncoderNet(nn.Module):
+    """Conv patch embedding + Transformer encoder with a CLS token."""
+
+    def __init__(self, c_in, n_classes, dropout=0.3, d_model=64, n_heads=4, n_layers=3, patch=16):
+        super().__init__()
+        self.stem = nn.Sequential(nn.Conv1d(c_in, 32, 7, padding=3), nn.BatchNorm1d(32), nn.ReLU(),
+                                  nn.Conv1d(32, d_model, patch, stride=patch))  # 1920 -> 120 tokens
+        n_tok = C.WIN_DL // patch
+        self.cls = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.pos = nn.Parameter(torch.randn(1, n_tok + 1, d_model) * 0.02)
+        layer = nn.TransformerEncoderLayer(d_model, n_heads, 2 * d_model, dropout=0.1,
+                                           batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, n_layers)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes))
+
+    def forward(self, x):
+        tok = self.stem(x).transpose(1, 2)
+        tok = torch.cat([self.cls.expand(len(tok), -1, -1), tok], 1) + self.pos
+        return self.head(self.norm(self.encoder(tok)[:, 0]))
+
+
+MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet}
+
+
+# --------------------------------------------------------------------------- #
+# Training
+# --------------------------------------------------------------------------- #
+def set_seed(seed):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+@torch.no_grad()
+def predict_logits(model, X, batch=512):
+    model.eval()
+    return torch.cat([model(X[i:i + batch]) for i in range(0, len(X), batch)]).float().cpu().numpy()
+
+
+def augment(xb):
+    """Per-channel amplitude scaling and additive Gaussian noise (in z-scored units)."""
+    scale = 1 + 0.1 * torch.randn(xb.shape[0], xb.shape[1], 1, device=xb.device)
+    return xb * scale + 0.05 * torch.randn_like(xb)
+
+
+def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEED):
+    set_seed(seed)
+    model = MODELS[name](Xtr.shape[1], n_classes, dropout=cfg["dropout"]).to(DEVICE)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["max_epochs"])
+    w = torch.tensor(E.class_weights(ytr.cpu().numpy(), n_classes), dtype=torch.float32, device=DEVICE)
+    yva_np = yva.cpu().numpy()
+    best_score, best_f1, best_state, best_epoch, bad = -np.inf, -1.0, None, 0, 0
+    for epoch in range(cfg["max_epochs"]):
+        model.train()
+        perm = torch.randperm(len(Xtr), device=DEVICE)
+        for i in range(0, len(perm), cfg["batch_size"]):
+            idx = perm[i:i + cfg["batch_size"]]
+            if len(idx) < 2:
+                continue
+            xb = augment(Xtr[idx]) if cfg["augment"] else Xtr[idx]
+            loss = Fnn.cross_entropy(model(xb), ytr[idx], weight=w,
+                                     label_smoothing=cfg.get("label_smoothing", 0.0))
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+        lv = predict_logits(model, Xva)
+        f1 = f1_score(yva_np, lv.argmax(1), average="macro")
+        if cfg.get("early_stop", "f1") == "loss":
+            score = -Fnn.cross_entropy(torch.tensor(lv), torch.tensor(yva_np)).item()
+        else:
+            score = f1
+        if score > best_score:
+            best_score, best_f1 = score, f1
+            best_state, best_epoch, bad = copy.deepcopy(model.state_dict()), epoch, 0
+        else:
+            bad += 1
+            if bad >= cfg["patience"]:
+                break
+    model.load_state_dict(best_state)
+    return model, best_f1, best_epoch
+
+
+def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
+    X_all, y_lab, subj, t_start = data
+    X = X_all[:, P.channel_indices(modality)]
+    y = P.task_labels(y_lab, task)
+    n_classes = len(C.CLASS_NAMES[task])
+    records, infos = [], []
+    t0 = time.time()
+    for test, train, val in E.loso_folds():
+        tr, va, te = np.isin(subj, train), np.isin(subj, val), subj == test
+        if cfg.get("window_norm", False):
+            # per-window z-score: removes subject-specific offsets, uses no cross-subject statistics
+            to_t = lambda a: torch.tensor((a - a.mean(2, keepdims=True)) / (a.std(2, keepdims=True) + 1e-6),
+                                          dtype=torch.float32, device=DEVICE)
+        else:
+            # channel-wise z-score with statistics from training subjects only
+            mu = X[tr].mean(axis=(0, 2), keepdims=True)
+            sd = X[tr].std(axis=(0, 2), keepdims=True) + 1e-6
+            to_t = lambda a: torch.tensor((a - mu) / sd, dtype=torch.float32, device=DEVICE)
+        Xtr, Xva, Xte = to_t(X[tr]), to_t(X[va]), to_t(X[te])
+        ytr = torch.tensor(y[tr], device=DEVICE)
+        yva = torch.tensor(y[va], device=DEVICE)
+        model, val_f1, epoch = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg, seed=C.SEED + test)
+        temp = E.fit_temperature(predict_logits(model, Xva), y[va])
+        logits = predict_logits(model, Xte)
+        records.append({"subject": subj[te], "t_start": t_start[te], "y_true": y[te],
+                        "proba_raw": E.apply_temperature(logits, 1.0),
+                        "proba_cal": E.apply_temperature(logits, temp)})
+        f1_te = f1_score(y[te], logits.argmax(1), average="macro")
+        infos.append({"test": int(test), "val": [int(v) for v in val], "best_epoch": epoch,
+                      "val_macro_f1": float(val_f1), "test_macro_f1": float(f1_te), "temperature": temp})
+        print(f"    S{test:<2d} best_epoch={epoch:2d} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}")
+        del Xtr, Xva, Xte, model
+        torch.cuda.empty_cache()
+    preds = E.save_predictions(records, name, task, modality)
+    with open(C.PRED_DIR / f"{name}__{task}__{modality}__folds.json", "w") as f:
+        json.dump(infos, f, indent=1)
+    pcols = [c for c in preds.columns if c.startswith("p_cal_")]
+    m = E.compute_metrics(preds.y_true.values, preds[pcols].values)
+    print(f"[deep] {name:11s} {task:6s} {modality:13s} pooled macro-F1={m['macro_f1']:.3f} "
+          f"bal-acc={m['balanced_acc']:.3f} ({time.time() - t0:.0f}s)")
+    return preds
+
+
+def load_data(log_eda=True):
+    """Concatenated [wrist, chest] windows. Skin-conductance level spans orders of magnitude
+    across people, so it is log-compressed before z-scoring."""
+    Xw, Xc, y, subj, t = P.load_windows()
+    X = np.concatenate([Xw, Xc], axis=1)
+    if log_eda:
+        channels = C.WRIST_CHANNELS + C.CHEST_CHANNELS
+        for name in ("EDA_tonic", "c_EDA"):
+            i = channels.index(name)
+            X[:, i] = np.log1p(np.clip(X[:, i], 0, None))
+    return X, y, subj, t
+
+
+def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
+        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG):
+    C.ensure_dirs()
+    print(f"[deep] device: {DEVICE}")
+    data = load_data()
+    for task in tasks:
+        for name in models:
+            for modality in modalities:
+                print(f"[deep] {name} / {task} / {modality}")
+                run_experiment(name, task, modality, data, cfg)
+        for name in ablation_models:
+            for sig in C.WRIST_SIGNAL_GROUPS:
+                print(f"[deep] {name} / {task} / wrist-no{sig}")
+                run_experiment(name, task, f"wrist-no{sig}", data, cfg)
