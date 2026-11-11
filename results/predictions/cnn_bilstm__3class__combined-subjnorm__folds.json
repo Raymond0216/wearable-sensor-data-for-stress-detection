@@ -1,0 +1,167 @@
+[
+ {
+  "test": 2,
+  "val": [
+   8,
+   11
+  ],
+  "best_epoch": 1,
+  "val_macro_f1": 0.7297959694244525,
+  "test_macro_f1": 0.4348512845220918,
+  "temperature": 2.2824993707097927
+ },
+ {
+  "test": 3,
+  "val": [
+   11,
+   13
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.8687498863910795,
+  "test_macro_f1": 0.8035625877853256,
+  "temperature": 1.462418318701264
+ },
+ {
+  "test": 4,
+  "val": [
+   3,
+   9
+  ],
+  "best_epoch": 11,
+  "val_macro_f1": 0.980073779016149,
+  "test_macro_f1": 0.6249171636845593,
+  "temperature": 1.536982111180168
+ },
+ {
+  "test": 5,
+  "val": [
+   7,
+   8
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.7752105103822484,
+  "test_macro_f1": 1.0,
+  "temperature": 2.007444280023821
+ },
+ {
+  "test": 6,
+  "val": [
+   8,
+   15
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.7341788572484478,
+  "test_macro_f1": 1.0,
+  "temperature": 1.8961181409798047
+ },
+ {
+  "test": 7,
+  "val": [
+   2,
+   5
+  ],
+  "best_epoch": 4,
+  "val_macro_f1": 0.8849872650134839,
+  "test_macro_f1": 0.9803641799157493,
+  "temperature": 1.8765766478807948
+ },
+ {
+  "test": 8,
+  "val": [
+   14,
+   16
+  ],
+  "best_epoch": 13,
+  "val_macro_f1": 0.9189141181551084,
+  "test_macro_f1": 0.42045419338848095,
+  "temperature": 2.166080584819316
+ },
+ {
+  "test": 9,
+  "val": [
+   5,
+   11
+  ],
+  "best_epoch": 10,
+  "val_macro_f1": 0.9957685468058912,
+  "test_macro_f1": 1.0,
+  "temperature": 0.7825278491335713
+ },
+ {
+  "test": 10,
+  "val": [
+   3,
+   11
+  ],
+  "best_epoch": 12,
+  "val_macro_f1": 0.9641932297222401,
+  "test_macro_f1": 0.6257309941520468,
+  "temperature": 1.4496211629138231
+ },
+ {
+  "test": 11,
+  "val": [
+   5,
+   9
+  ],
+  "best_epoch": 15,
+  "val_macro_f1": 1.0,
+  "test_macro_f1": 1.0,
+  "temperature": 0.11984180617184623
+ },
+ {
+  "test": 13,
+  "val": [
+   6,
+   16
+  ],
+  "best_epoch": 2,
+  "val_macro_f1": 0.7502464033985636,
+  "test_macro_f1": 0.6171101060723356,
+  "temperature": 2.2773628381746205
+ },
+ {
+  "test": 14,
+  "val": [
+   10,
+   15
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.672747598850156,
+  "test_macro_f1": 0.46279234585400425,
+  "temperature": 2.2677285363085615
+ },
+ {
+  "test": 15,
+  "val": [
+   11,
+   16
+  ],
+  "best_epoch": 16,
+  "val_macro_f1": 0.9188576653253197,
+  "test_macro_f1": 0.8696553492290224,
+  "temperature": 1.739190985577842
+ },
+ {
+  "test": 16,
+  "val": [
+   10,
+   14
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.599775065452266,
+  "test_macro_f1": 0.9354071216140182,
+  "temperature": 2.4140020952436876
+ },
+ {
+  "test": 17,
+  "val": [
+   4,
+   13
+  ],
+  "best_epoch": 1,
+  "val_macro_f1": 0.6872468799726463,
+  "test_macro_f1": 0.29239766081871343,
+  "temperature": 2.407901068595044
+ }
+]

@@ -1,4 +1,9 @@
-"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer encoder) on raw 32 Hz signals, LOSO-CV."""
+"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer encoder) on raw 32 Hz signals, LOSO-CV.
+
+Normalisation of the raw channels:
+  * default modalities ('wrist', ...): per-window z-score (DL_CONFIG['window_norm']=True) or
+    channel z-score with training-subject statistics (window_norm=False);
+  * '-subjnorm' modalities: channel z-score within each subject (all of its windows, no labels)."""
 import copy
 import json
 import time
@@ -158,14 +163,21 @@ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEE
 
 def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
     X_all, y_lab, subj, t_start = data
-    X = X_all[:, P.channel_indices(modality)]
+    X = X_all[:, P.channel_indices(modality)]          # fancy indexing -> a copy, safe to modify
+    subj_norm = P.split_modality(modality)[1]
+    if subj_norm:
+        # per-subject channel z-score (each subject's own windows, no labels); replaces the
+        # window / training-set normalisation below, which would otherwise undo it
+        X = P.per_subject_zscore(X, subj, inplace=True)
     y = P.task_labels(y_lab, task)
     n_classes = len(C.CLASS_NAMES[task])
     records, infos = [], []
     t0 = time.time()
     for test, train, val in E.loso_folds():
         tr, va, te = np.isin(subj, train), np.isin(subj, val), subj == test
-        if cfg.get("window_norm", False):
+        if subj_norm:
+            to_t = lambda a: torch.tensor(a, dtype=torch.float32, device=DEVICE)
+        elif cfg.get("window_norm", False):
             # per-window z-score: removes subject-specific offsets, uses no cross-subject statistics
             to_t = lambda a: torch.tensor((a - a.mean(2, keepdims=True)) / (a.std(2, keepdims=True) + 1e-6),
                                           dtype=torch.float32, device=DEVICE)
@@ -213,7 +225,8 @@ def load_data(log_eda=True):
 
 
 def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
-        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG):
+        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS):
+    """subject_norm_models: deep models that are also run with per-subject channel z-scoring."""
     C.ensure_dirs()
     print(f"[deep] device: {DEVICE}")
     data = load_data()
@@ -222,6 +235,11 @@ def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "comb
             for modality in modalities:
                 print(f"[deep] {name} / {task} / {modality}")
                 run_experiment(name, task, modality, data, cfg)
+        for name in subject_norm_models:
+            for modality in modalities:
+                mod = modality + C.SUBJECT_NORM_SUFFIX
+                print(f"[deep] {name} / {task} / {mod}")
+                run_experiment(name, task, mod, data, cfg)
         for name in ablation_models:
             for sig in C.WRIST_SIGNAL_GROUPS:
                 print(f"[deep] {name} / {task} / wrist-no{sig}")

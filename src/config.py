@@ -47,6 +47,13 @@ WRIST_SIGNAL_GROUPS = {
 # Validation: subjects held out from each LOSO training fold for tuning / early stopping / calibration
 N_VAL_SUBJECTS = 2
 
+# Per-subject normalisation variant: a modality name ending in this suffix (e.g. "wrist-subjnorm")
+# z-scores every feature / raw channel within each subject, using all of that subject's windows
+# and no labels. For the held-out subject this assumes an unlabelled calibration period, so these
+# results are reported separately from the main LOSO results.
+SUBJECT_NORM_SUFFIX = "-subjnorm"
+SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that also get the variant (compute cost)
+
 # Deep-learning hyper-parameters
 DL_CONFIG = {
     "batch_size": 64,

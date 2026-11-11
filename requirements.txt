@@ -9,6 +9,8 @@ neurokit2>=0.2.7
 shap>=0.44
 tqdm>=4.66
 pyarrow>=14
-# PyTorch with CUDA: install separately, e.g.
-#   pip install torch --index-url https://download.pytorch.org/whl/cu124
-torch>=2.2
+# PyTorch with CUDA 12.8. The exact "+cu128" pin is required: PyPI's Windows torch
+# wheels are CPU-only and newer, so an unpinned "torch" would replace the GPU build.
+# For a CPU-only machine, change this line to: torch>=2.2
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128

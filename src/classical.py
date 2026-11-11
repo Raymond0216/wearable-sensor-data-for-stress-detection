@@ -1,4 +1,7 @@
-"""Classical feature-engineered baselines (Random Forest, XGBoost, SVM) under strict LOSO-CV."""
+"""Classical feature-engineered baselines (Random Forest, XGBoost, SVM) under strict LOSO-CV.
+
+A modality ending in '-subjnorm' (e.g. 'wrist-subjnorm') first z-scores every feature within each
+subject (no labels used) - see preprocessing.per_subject_zscore."""
 import json
 import time
 from itertools import product
@@ -83,6 +86,9 @@ def run_experiment(name, task, modality, df, n_jobs=-1):
     y = P.task_labels(df.label.values, task)
     subj, t_start = df.subject.values, df.t_start.values
     n_classes = len(C.CLASS_NAMES[task])
+    if P.split_modality(modality)[1]:
+        # per-subject z-score before the pipeline (whose imputer + scaler still use training subjects)
+        X = P.per_subject_zscore(X, subj)
     want_shap = modality in ("wrist", "combined")
     t0 = time.time()
     out = Parallel(n_jobs=n_jobs)(
@@ -106,13 +112,16 @@ def run_experiment(name, task, modality, df, n_jobs=-1):
 
 
 def run(models=("rf", "xgb", "svm"), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
-        ablation_models=("xgb",), n_jobs=-1):
+        ablation_models=("xgb",), n_jobs=-1, subject_norm=True):
+    """subject_norm=True also runs every model x modality with per-subject feature z-scoring."""
     C.ensure_dirs()
     df = P.load_features()
     for task in tasks:
         for name in models:
             for modality in modalities:
                 run_experiment(name, task, modality, df, n_jobs)
+                if subject_norm:
+                    run_experiment(name, task, modality + C.SUBJECT_NORM_SUFFIX, df, n_jobs)
         for name in ablation_models:
             for sig in C.WRIST_SIGNAL_GROUPS:
                 run_experiment(name, task, f"wrist-no{sig}", df, n_jobs)

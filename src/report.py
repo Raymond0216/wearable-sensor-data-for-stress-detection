@@ -10,6 +10,7 @@ from sklearn.metrics import confusion_matrix
 
 from . import config as C
 from . import evaluation as E
+from . import preprocessing as P
 
 NAMES = {"rf": "Random Forest", "xgb": "XGBoost", "svm": "SVM",
          "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer"}
@@ -38,17 +39,19 @@ def load_predictions():
         model, task, modality = f.stem.split("__")
         if model in NAMES:
             exps[(model, task, modality)] = pd.read_csv(f)
-    # late fusion = average of wrist-only and chest-only probabilities
+    # late fusion = average of wrist-only and chest-only probabilities (also for -subjnorm runs)
     for (model, task, modality) in list(exps):
-        if modality == "wrist" and (model, task, "chest") in exps:
-            m = exps[(model, task, "wrist")].merge(exps[(model, task, "chest")],
-                                                   on=["subject", "t_start", "y_true"], suffixes=("_w", "_c"))
+        base, sn = P.split_modality(modality)
+        suffix = C.SUBJECT_NORM_SUFFIX if sn else ""
+        if base == "wrist" and (model, task, "chest" + suffix) in exps:
+            m = exps[(model, task, modality)].merge(exps[(model, task, "chest" + suffix)],
+                                                    on=["subject", "t_start", "y_true"], suffixes=("_w", "_c"))
             out = m[["subject", "t_start", "y_true"]].copy()
             k = len([c for c in m.columns if c.startswith("p_cal_") and c.endswith("_w")])
             for kind in ("raw", "cal"):
                 for j in range(k):
                     out[f"p_{kind}_{j}"] = (m[f"p_{kind}_{j}_w"] + m[f"p_{kind}_{j}_c"]) / 2
-            exps[(model, task, "late-fusion")] = out
+            exps[(model, task, "late-fusion" + suffix)] = out
     return exps
 
 
@@ -118,6 +121,19 @@ def statistical_tests(ps):
             t["p_holm"] = E.holm_correction(t.p.values)
             t["significant"] = t.p_holm < 0.05
             out.append(t.assign(task=task, family_of_tests="modalities@each-model"))
+        # per-subject normalisation vs the same model / modality without it
+        d = ps[ps.task == task]
+        frames = []
+        for (model, mod), _ in d.groupby(["model", "modality"]):
+            base, sn = P.split_modality(mod)
+            pair = d[(d.model == model) & d.modality.isin([base, mod])]
+            if sn and pair.modality.nunique() == 2:
+                frames.append(E.paired_wilcoxon(pair, group_col="modality").assign(model=model))
+        if frames:
+            t = pd.concat(frames, ignore_index=True)
+            t["p_holm"] = E.holm_correction(t.p.values)
+            t["significant"] = t.p_holm < 0.05
+            out.append(t.assign(task=task, family_of_tests="subjnorm-vs-default@each-model"))
     if out:
         res = pd.concat(out, ignore_index=True)
         res.to_csv(C.TABLE_DIR / "wilcoxon_holm_tests.csv", index=False)
@@ -255,6 +271,43 @@ def plot_ablation(ps):
     return ab
 
 
+def plot_subject_norm(ps):
+    """Δ macro-F1 of per-subject normalisation vs the default normalisation, per model and sensor."""
+    rows = []
+    for task in C.TASKS:
+        d = ps[ps.task == task]
+        for (model, mod), g in d.groupby(["model", "modality"]):
+            base, sn = P.split_modality(mod)
+            if not sn:
+                continue
+            ref = d[(d.model == model) & (d.modality == base)].set_index("subject").macro_f1
+            new = g.set_index("subject").macro_f1
+            delta = (new - ref).dropna()
+            if len(delta):
+                rows.append({"task": task, "model": model, "modality": base,
+                             "macro_f1_default": ref.mean(), "macro_f1_subjnorm": new.mean(),
+                             "delta_mean": delta.mean(), "delta_se": delta.std() / np.sqrt(len(delta)),
+                             "n_subjects_improved": int((delta > 0).sum()), "n_subjects": len(delta)})
+    if not rows:
+        return None
+    sn = pd.DataFrame(rows)
+    sn.to_csv(C.TABLE_DIR / "subject_norm_comparison.csv", index=False)
+    tasks = sn.task.unique()
+    palette = dict(zip(NAMES.values(), sns.color_palette("Set2", len(NAMES))))   # same colour per model
+    fig, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 4), squeeze=False)
+    for ax, task in zip(axes[0], tasks):
+        s = sn[sn.task == task].assign(Model=lambda x: x.model.map(NAMES))
+        order = [m for m in MAIN_MODALITIES if m in s.modality.unique()]
+        hue_order = [n for n in NAMES.values() if n in s.Model.unique()]
+        sns.barplot(data=s, x="modality", y="delta_mean", hue="Model", order=order, hue_order=hue_order,
+                    ax=ax, palette=palette)
+        ax.axhline(0, color="k", lw=0.8)
+        ax.set_xlabel("Sensor"); ax.set_ylabel("Δ macro-F1 (per-subject norm − default)")
+        ax.set_title(f"Per-subject normalisation — {task}")
+    _save(fig, "results_subject_norm.png")
+    return sn
+
+
 def plot_shap(top=20):
     try:
         import shap
@@ -336,6 +389,7 @@ def run():
     selective_prediction(exps)
     plot_per_subject(ps)
     plot_ablation(ps)
+    sn = plot_subject_norm(ps)
     plot_shap()
     error_analysis(exps, ps)
 
@@ -346,5 +400,9 @@ def run():
     if len(tests):
         sig = tests[tests.significant]
         print(f"[report] {len(sig)}/{len(tests)} pairwise Wilcoxon tests significant after Holm correction")
+    if sn is not None:
+        print("[report] per-subject normalisation, Δ macro-F1 vs default:")
+        print(sn[["task", "modality", "model", "macro_f1_default", "macro_f1_subjnorm", "delta_mean",
+                  "n_subjects_improved"]].round(3).to_string(index=False))
     print(f"[report] tables -> {C.TABLE_DIR}\n[report] figures -> {C.FIG_DIR}\n"
           f"[report] summary -> {C.RESULTS_DIR / 'results_summary.md'}")

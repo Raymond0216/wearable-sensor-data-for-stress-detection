@@ -7,6 +7,7 @@ For every subject this produces
 Windows are 60 s long with a 5 s step and never cross a condition boundary.
 """
 import pickle
+import warnings
 from fractions import Fraction
 
 import neurokit2 as nk
@@ -230,8 +231,36 @@ def load_features(subjects=C.SUBJECTS):
     return df[df.subject.isin(subjects)].reset_index(drop=True)
 
 
+def split_modality(modality):
+    """'wrist-subjnorm' -> ('wrist', True); 'wrist' -> ('wrist', False)."""
+    if modality.endswith(C.SUBJECT_NORM_SUFFIX):
+        return modality[: -len(C.SUBJECT_NORM_SUFFIX)], True
+    return modality, False
+
+
+def per_subject_zscore(X, subjects, inplace=False):
+    """Z-score every feature (2-D: windows x features) or raw channel (3-D: windows x channels x
+    time) within each subject, using all of that subject's windows. No labels are used, so for the
+    held-out subject this corresponds to an unlabelled calibration period on a new user."""
+    X = X if inplace else X.copy()
+    axes = (0,) if X.ndim == 2 else (0, 2)
+    subjects = np.asarray(subjects)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)      # all-NaN feature for one subject
+        for s in np.unique(subjects):
+            m = subjects == s
+            xs = X[m]
+            mu = np.nanmean(xs, axis=axes, keepdims=True)
+            sd = np.nanstd(xs, axis=axes, keepdims=True)
+            sd = np.where(np.isfinite(sd) & (sd > 1e-8), sd, 1.0)
+            X[m] = (xs - mu) / sd
+    return X
+
+
 def feature_columns(df, modality):
-    """Feature columns for a modality: wrist, chest, combined or wrist-no<SIGNAL> ablations."""
+    """Feature columns for a modality: wrist, chest, combined or wrist-no<SIGNAL> ablations
+    (an optional '-subjnorm' suffix selects the same columns)."""
+    modality, _ = split_modality(modality)
     cols = [c for c in df.columns if c[:2] in ("w_", "c_")]
     if modality == "wrist":
         return [c for c in cols if c.startswith("w_")]
@@ -247,6 +276,7 @@ def feature_columns(df, modality):
 
 def channel_indices(modality):
     """Indices into the concatenated [wrist, chest] raw-signal channels for a modality."""
+    modality, _ = split_modality(modality)
     nw = len(C.WRIST_CHANNELS)
     if modality == "wrist":
         return list(range(nw))
