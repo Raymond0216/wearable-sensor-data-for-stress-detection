@@ -1,9 +1,13 @@
-"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer encoder) on raw 32 Hz signals, LOSO-CV.
+"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer) on raw 32 Hz signals,
+LOSO-CV.
 
-Normalisation of the raw channels:
+Normalisation of the raw channels (see config.NORM_VARIANTS):
   * default modalities ('wrist', ...): per-window z-score (DL_CONFIG['window_norm']=True) or
     channel z-score with training-subject statistics (window_norm=False);
-  * '-subjnorm' modalities: channel z-score within each subject (all of its windows, no labels)."""
+  * '-trainnorm':  channel z-score with training-subject statistics, whatever window_norm says;
+  * '-subjnorm':   channel z-score within each subject (all of its windows, no labels);
+  * '-robustnorm': as -subjnorm with median / IQR and clipping;
+  * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels."""
 import copy
 import json
 import time
@@ -97,7 +101,35 @@ class TransformerEncoderNet(nn.Module):
         return self.head(self.norm(self.encoder(tok)[:, 0]))
 
 
-MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet}
+class ConvTransformer(nn.Module):
+    """The conv stem of the 1D-CNN+BiLSTM (local patterns, 1920 samples -> 60 one-second tokens)
+    followed by a small pre-norm Transformer encoder with fixed sinusoidal positions and mean
+    pooling. Compared with TransformerEncoderNet it has fewer things to learn from 15 subjects:
+    no learned positions, no CLS token, half as many tokens, 2 layers instead of 3."""
+
+    def __init__(self, c_in, n_classes, dropout=0.3, d_model=64, n_heads=4, n_layers=2, max_len=512):
+        super().__init__()
+        self.stem = nn.Sequential(conv_block(c_in, 32, 7, 4), conv_block(32, d_model, 7, 4),
+                                  conv_block(d_model, d_model, 5, 2))        # 1920 -> 60 tokens
+        pos = torch.arange(max_len).unsqueeze(1).float()
+        div = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
+        pe = torch.zeros(max_len, d_model)
+        pe[:, 0::2], pe[:, 1::2] = torch.sin(pos * div), torch.cos(pos * div)
+        self.register_buffer("pos", pe.unsqueeze(0))
+        layer = nn.TransformerEncoderLayer(d_model, n_heads, 2 * d_model, dropout=0.1,
+                                           batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes))
+
+    def forward(self, x):
+        tok = self.stem(x).transpose(1, 2)
+        tok = tok + self.pos[:, :tok.shape[1]]
+        return self.head(self.norm(self.encoder(tok)).mean(1))
+
+
+MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet,
+          "conv_transformer": ConvTransformer}
 
 
 # --------------------------------------------------------------------------- #
@@ -122,10 +154,23 @@ def augment(xb):
 
 
 def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEED):
+    cfg = {**cfg, **cfg.get("model_overrides", {}).get(name, {})}    # per-model settings, if any
     set_seed(seed)
     model = MODELS[name](Xtr.shape[1], n_classes, dropout=cfg["dropout"]).to(DEVICE)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["max_epochs"])
+    if cfg.get("no_decay_norm_bias", False):
+        groups = [{"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": cfg["weight_decay"]},
+                  {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0}]
+        opt = torch.optim.AdamW(groups, lr=cfg["lr"])
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    warm, total = cfg.get("warmup_epochs", 0), cfg["max_epochs"]
+    if warm:
+        # linear warm-up, then cosine decay to zero at max_epochs
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda e: (e + 1) / warm if e < warm
+            else 0.5 * (1 + np.cos(np.pi * (e - warm) / max(1, total - warm))))
+    else:
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total)
     w = torch.tensor(E.class_weights(ytr.cpu().numpy(), n_classes), dtype=torch.float32, device=DEVICE)
     yva_np = yva.cpu().numpy()
     best_score, best_f1, best_state, best_epoch, bad = -np.inf, -1.0, None, 0, 0
@@ -164,11 +209,17 @@ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEE
 def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
     X_all, y_lab, subj, t_start = data
     X = X_all[:, P.channel_indices(modality)]          # fancy indexing -> a copy, safe to modify
-    subj_norm = P.split_modality(modality)[1]
-    if subj_norm:
-        # per-subject channel z-score (each subject's own windows, no labels); replaces the
-        # window / training-set normalisation below, which would otherwise undo it
+    variant = P.split_modality(modality)[1]
+    # The three variants below normalise with each subject's own windows (no labels) and replace
+    # the window / training-set normalisation further down, which would otherwise undo them.
+    if variant == "subjnorm":
         X = P.per_subject_zscore(X, subj, inplace=True)
+    elif variant == "robustnorm":
+        X = P.per_subject_robust_scale(X, subj)
+    elif variant == "hybrid":
+        X = P.hybrid_normalise(X, subj)
+    subj_norm = variant in C.CALIBRATION_VARIANTS
+    window_norm = cfg.get("window_norm", False) and variant != "trainnorm"
     y = P.task_labels(y_lab, task)
     n_classes = len(C.CLASS_NAMES[task])
     records, infos = [], []
@@ -177,7 +228,7 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
         tr, va, te = np.isin(subj, train), np.isin(subj, val), subj == test
         if subj_norm:
             to_t = lambda a: torch.tensor(a, dtype=torch.float32, device=DEVICE)
-        elif cfg.get("window_norm", False):
+        elif window_norm:
             # per-window z-score: removes subject-specific offsets, uses no cross-subject statistics
             to_t = lambda a: torch.tensor((a - a.mean(2, keepdims=True)) / (a.std(2, keepdims=True) + 1e-6),
                                           dtype=torch.float32, device=DEVICE)
@@ -225,22 +276,26 @@ def load_data(log_eda=True):
 
 
 def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
-        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS):
-    """subject_norm_models: deep models that are also run with per-subject channel z-scoring."""
+        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS,
+        norms=None):
+    """norms: which normalisations to run for every model, e.g. ("hybrid",) or ("default", "trainnorm").
+    None keeps the standard behaviour: "default" for every model plus "subjnorm" for the models in
+    subject_norm_models. Ablations belong to the default normalisation and run only when it is included."""
     C.ensure_dirs()
     print(f"[deep] device: {DEVICE}")
     data = load_data()
     for task in tasks:
         for name in models:
-            for modality in modalities:
-                print(f"[deep] {name} / {task} / {modality}")
-                run_experiment(name, task, modality, data, cfg)
-        for name in subject_norm_models:
-            for modality in modalities:
-                mod = modality + C.SUBJECT_NORM_SUFFIX
-                print(f"[deep] {name} / {task} / {mod}")
-                run_experiment(name, task, mod, data, cfg)
-        for name in ablation_models:
-            for sig in C.WRIST_SIGNAL_GROUPS:
-                print(f"[deep] {name} / {task} / wrist-no{sig}")
-                run_experiment(name, task, f"wrist-no{sig}", data, cfg)
+            if norms is None:
+                suffixes = [""] + ([C.SUBJECT_NORM_SUFFIX] if name in subject_norm_models else [])
+            else:
+                suffixes = ["" if n == "default" else f"-{n}" for n in norms]
+            for suffix in suffixes:
+                for modality in modalities:
+                    print(f"[deep] {name} / {task} / {modality}{suffix}")
+                    run_experiment(name, task, modality + suffix, data, cfg)
+        if norms is None or "default" in norms:
+            for name in ablation_models:
+                for sig in C.WRIST_SIGNAL_GROUPS:
+                    print(f"[deep] {name} / {task} / wrist-no{sig}")
+                    run_experiment(name, task, f"wrist-no{sig}", data, cfg)

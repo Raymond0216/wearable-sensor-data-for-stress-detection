@@ -25,12 +25,33 @@ python main.py all            # preprocess -> eda -> classical -> deep -> evalua
 python main.py preprocess     # ~1 min, caches windows/features in data/processed/
 python main.py eda
 python main.py classical      # RF / XGBoost / SVM, ~20 min on 12 cores (incl. per-subject normalisation runs)
-python main.py deep           # 1D-CNN+BiLSTM / TCN / Transformer, GPU recommended
+python main.py deep           # 1D-CNN+BiLSTM / TCN / Transformer / Conv-Transformer, GPU recommended
 python main.py evaluate       # tables + figures in results/
 ```
 
 Useful options: `--tasks binary 3class`, `--modalities wrist chest combined`,
-`--models xgb cnn_bilstm`, `--no-ablation`, `--no-subject-norm`, `--epochs 30`.
+`--models xgb cnn_bilstm`, `--norms hybrid trainnorm`, `--no-ablation`, `--no-subject-norm`,
+`--epochs 30`, `--results-dir results_trial`.
+
+### Running only part of the experiments
+
+Re-running an experiment **overwrites** its files in `results/predictions/` (the file name is
+`{model}__{task}__{modality}.csv`), and deep models do not give bit-identical numbers on a GPU. To add
+new experiments without touching finished ones:
+
+```bash
+python main.py deep --models conv_transformer                       # only the new model
+python main.py deep --models cnn_bilstm --norms hybrid trainnorm    # only these normalisation variants
+python main.py deep --models tcn transformer --norms subjnorm       # -subjnorm for the other deep models
+python main.py evaluate                                             # rebuild all tables and figures
+```
+
+- `--models` limits the stage to those models; ablations run only for a selected model.
+- `--norms` runs exactly the listed normalisations (`default` is the plain `wrist` / `chest` / `combined` run).
+  Without `default` in the list, the default runs and the ablations are not repeated.
+- `--results-dir DIR` reads and writes predictions, tables and figures in `DIR` instead of `results/`. Use it
+  for trials that change a setting without changing the file name (e.g. editing `DL_CONFIG`), and pass the
+  same option to `evaluate`.
 
 ## Pipeline
 
@@ -40,43 +61,74 @@ Useful options: `--tasks binary 3class`, `--modalities wrist chest combined`,
 | Features | 49 wrist + 56 chest features per window: ACC statistics, HR/HRV (from BVP peaks or ECG R-peaks), SCL/SCR, temperature, EMG, respiration | `src/features.py` |
 | EDA | Class balance, session traces, subject variability, effect sizes, PCA, wrist-vs-chest HR agreement, STAI/SAM manipulation check | `src/eda.py` |
 | Classical | RF, XGBoost, SVM (class-weighted) with median imputation + scaling fitted on training subjects; every model × modality is also run with per-subject feature normalisation (see below) | `src/classical.py` |
-| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM is also run with per-subject channel normalisation | `src/deep.py` |
-| Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, per-subject normalisation comparison, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
+| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM is also run with per-subject channel normalisation; further normalisation variants on request (see below) | `src/deep.py` |
+| Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, normalisation-variant comparison, validation summary, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
 
 **Validation protocol.** Strict 15-fold leave-one-subject-out CV. In each fold, 2 of the 14 training subjects
 are held out for hyper-parameter selection, early stopping and temperature-scaling calibration, so the test
 subject never influences training. Tasks: 3-class (baseline / stress / amusement) and binary (stress vs non-stress).
 
-## Per-subject normalisation
+## Normalisation variants
 
 People differ a lot in their resting physiology (e.g. skin-conductance level varies several-fold between
-subjects), and the EDA shows that within-subject stress effects are 2–3× larger than pooled effects. The
-per-subject variant removes these offsets by z-scoring each feature (classical) or raw channel (deep)
-**within each subject**, using all of that subject's windows. Modalities with this variant end in
-`-subjnorm` (e.g. `wrist-subjnorm`, `late-fusion-subjnorm`).
+subjects), and the EDA shows that within-subject stress effects are 2–3× larger than pooled effects.
+How the inputs are normalised decides how much of this between-person difference the model sees. A variant
+is selected by a suffix on the modality name (e.g. `wrist-subjnorm`, `late-fusion-hybrid`).
 
-| Normalisation | Statistics from | Used by |
+| Name | What is normalised, with which statistics | Models | Uses the test subject's unlabelled signals |
+|---|---|---|---|
+| default (classical) | features, statistics of all training subjects (inside the scikit-learn pipeline) | RF, XGBoost, SVM | no |
+| default (deep) | every 60 s window on its own (`DL_CONFIG["window_norm"]`): keeps signal shape, removes level | all deep | no |
+| `-trainnorm` | raw channels, statistics of the training subjects: keeps level, including between-person offsets | deep | no |
+| `-subjnorm` | every feature / raw channel z-scored within each subject (all its windows) | classical + deep | **yes** |
+| `-robustnorm` | as `-subjnorm` with median / IQR and clipping to ±5, so artefacts cannot inflate a subject's scale | deep | **yes** |
+| `-hybrid` | per-window z-scored signal **plus** constant channels holding each window's mean and log-SD, z-scored within the subject (3× the channels) | deep | **yes** |
+
+For deep models the fair three-way comparison is `-trainnorm` (no handling of between-person differences)
+vs `-subjnorm` / `-robustnorm` (level relative to the person) vs default per-window (shape only);
+`-hybrid` gives the model both shape and person-relative level.
+
+**How to report it.** The held-out subject's *labels* are never used. The three variants marked **yes** do use
+its *unlabelled* signals, which corresponds to a new user who first wears the device for a calibration
+period. Report these results **separately** from the main LOSO results, not as a replacement. Because the
+statistics include all of the subject's windows, the subject's own mix of conditions slightly affects them,
+which is worth noting as a limitation.
+
+**What runs by default.** `python main.py classical` runs every model × modality with the default and
+`-subjnorm`. `python main.py deep` runs the default for every model and `-subjnorm` only for the models in
+`SUBJECT_NORM_DEEP_MODELS` (1D-CNN+BiLSTM), to limit GPU time. `--no-subject-norm` skips `-subjnorm`;
+`--norms` chooses the list explicitly (see *Running only part of the experiments*).
+
+## Conv-Transformer
+
+`conv_transformer` is a second Transformer that is easier to train on 15 subjects. The original
+`transformer` (patch embedding, CLS token, learned positions, 3 layers, shared training settings) is kept
+unchanged, so both appear in the results and can be compared.
+
+| | `transformer` | `conv_transformer` |
 |---|---|---|
-| Training-set (default, classical) | all training subjects, inside the scikit-learn pipeline | `wrist`, `chest`, `combined` |
-| Per-window (default, deep) | each 60 s window on its own (`DL_CONFIG["window_norm"]`) | `wrist`, `chest`, `combined` |
-| **Per-subject** | each subject's own windows, **no labels** | `*-subjnorm` |
+| Tokens | conv + 0.5 s patches → 120 tokens | the 3-block conv stem of the 1D-CNN+BiLSTM → 60 one-second tokens |
+| Positions / pooling | learned positions, CLS token | fixed sinusoidal positions, mean pooling |
+| Encoder | 3 pre-norm layers | 2 pre-norm layers |
+| Training | lr 1e-3, cosine decay, ≤ 60 epochs, patience 10 | lr 3e-4, 5 warm-up epochs then cosine decay, ≤ 100 epochs, patience 15, no weight decay on normalisation weights and biases |
 
-**How to report it.** The held-out subject's *labels* are never used, but its *unlabelled* signals are, so
-this corresponds to a new user who first wears the device for a short calibration period. Report these
-results **separately** from the main LOSO results, not as a replacement. Because the statistics include all
-of the subject's windows, the subject's own mix of conditions slightly affects its mean, which is worth
-noting as a limitation.
+The training settings are in `DL_CONFIG["model_overrides"]` (`src/config.py`); models without an entry there
+train exactly as before, so existing 1D-CNN+BiLSTM / TCN / Transformer results stay valid.
 
-- Classical: every model × modality is also run with `-subjnorm` (the pipeline's imputer and scaler are still fitted on training subjects).
-- Deep: only the models in `SUBJECT_NORM_DEEP_MODELS` (default: 1D-CNN+BiLSTM), to limit GPU time. The per-subject
-  z-score replaces the per-window / training-set normalisation for these runs.
-- `--no-subject-norm` skips all of these runs.
+## Choosing between variants
+
+With 15 subjects, picking the variant with the best LOSO *test* score amounts to tuning on the test set.
+`results/tables/validation_summary.csv` lists, for every run, the macro-F1 on the two validation subjects of
+each fold (and, for deep models, the epoch at which training stopped). Choose variants with that table,
+report every variant that was tried, and keep the test scores for the final comparison.
 
 ## Outputs
 
 - `results/results_summary.md` — main results table (mean ± SD over the 15 held-out subjects)
 - `results/tables/` — per-subject metrics, Wilcoxon-Holm tests, ablations, selective prediction, SHAP importance, EDA tables
-  - `subject_norm_comparison.csv` — Δ macro-F1 of per-subject normalisation vs default, and how many subjects improved
-  - `wilcoxon_holm_tests.csv` — includes the family `subjnorm-vs-default@each-model`
-- `results/figures/` — EDA and results figures, including `results_subject_norm.png`
+  - `normalisation_comparison.csv` — Δ macro-F1 of every normalisation variant vs the default, and how many subjects improved
+    (replaces `subject_norm_comparison.csv`)
+  - `validation_summary.csv` — validation-subject macro-F1 and stopping epoch of every run
+  - `wilcoxon_holm_tests.csv` — includes one family per variant, e.g. `subjnorm-vs-default@each-model`
+- `results/figures/` — EDA and results figures, including `results_normalisation.png` (replaces `results_subject_norm.png`)
 - `results/predictions/` — out-of-fold probabilities for every model / task / modality

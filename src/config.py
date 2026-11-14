@@ -47,12 +47,18 @@ WRIST_SIGNAL_GROUPS = {
 # Validation: subjects held out from each LOSO training fold for tuning / early stopping / calibration
 N_VAL_SUBJECTS = 2
 
-# Per-subject normalisation variant: a modality name ending in this suffix (e.g. "wrist-subjnorm")
-# z-scores every feature / raw channel within each subject, using all of that subject's windows
-# and no labels. For the held-out subject this assumes an unlabelled calibration period, so these
-# results are reported separately from the main LOSO results.
+# Normalisation variants: a modality name ending in "-<variant>" (e.g. "wrist-subjnorm") selects it.
+#   subjnorm    z-score every feature / raw channel within each subject (all its windows, no labels)
+#   robustnorm  deep only: as subjnorm but median / IQR and clipping, robust to motion artefacts
+#   hybrid      deep only: per-window z-scored shape + per-subject z-scored window level as extra channels
+#   trainnorm   deep only: channel z-score with training-subject statistics (no test-subject data)
+# subjnorm, robustnorm and hybrid use the held-out subject's *unlabelled* signals, i.e. they assume a
+# calibration period on a new user, so they are reported separately from the main LOSO results.
+NORM_VARIANTS = ("subjnorm", "robustnorm", "hybrid", "trainnorm")
+CALIBRATION_VARIANTS = ("subjnorm", "robustnorm", "hybrid")
+CLASSICAL_NORM_VARIANTS = ("subjnorm",)
 SUBJECT_NORM_SUFFIX = "-subjnorm"
-SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that also get the variant (compute cost)
+SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that get "-subjnorm" in a default run (compute cost)
 
 # Deep-learning hyper-parameters
 DL_CONFIG = {
@@ -67,10 +73,26 @@ DL_CONFIG = {
     # statistics from the training subjects are used instead.
     "window_norm": True,
     "early_stop": "loss",   # "loss" or "f1" on the validation subjects
+    # Per-model overrides of the settings above. Models not listed here train exactly as before.
+    #   warmup_epochs       linear learning-rate warm-up before the cosine decay
+    #   no_decay_norm_bias  no weight decay on normalisation weights and biases
+    "model_overrides": {
+        "conv_transformer": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
+                             "no_decay_norm_bias": True},
+    },
 }
 
 # Evaluation
 ECE_BINS = 15
+
+
+def set_results_dir(path):
+    """Write predictions / tables / figures somewhere else (e.g. to try a setting without
+    overwriting results/). Relative paths are taken from the project root."""
+    global RESULTS_DIR, FIG_DIR, TABLE_DIR, PRED_DIR
+    path = Path(path)
+    RESULTS_DIR = path if path.is_absolute() else ROOT / path
+    FIG_DIR, TABLE_DIR, PRED_DIR = RESULTS_DIR / "figures", RESULTS_DIR / "tables", RESULTS_DIR / "predictions"
 
 
 def ensure_dirs():

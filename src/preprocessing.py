@@ -232,10 +232,12 @@ def load_features(subjects=C.SUBJECTS):
 
 
 def split_modality(modality):
-    """'wrist-subjnorm' -> ('wrist', True); 'wrist' -> ('wrist', False)."""
-    if modality.endswith(C.SUBJECT_NORM_SUFFIX):
-        return modality[: -len(C.SUBJECT_NORM_SUFFIX)], True
-    return modality, False
+    """'wrist-subjnorm' -> ('wrist', 'subjnorm'); 'wrist' -> ('wrist', '').
+    The second element is the normalisation variant (see config.NORM_VARIANTS), '' for the default."""
+    for v in C.NORM_VARIANTS:
+        if modality.endswith("-" + v):
+            return modality[: -len(v) - 1], v
+    return modality, ""
 
 
 def per_subject_zscore(X, subjects, inplace=False):
@@ -257,9 +259,39 @@ def per_subject_zscore(X, subjects, inplace=False):
     return X
 
 
+def per_subject_robust_scale(X, subjects, clip=5.0):
+    """Raw channels (windows x channels x time): subtract each subject's median, divide by its
+    inter-quartile range and clip to +-clip. Like per_subject_zscore (no labels used) but a few
+    large motion artefacts cannot inflate a subject's scale."""
+    X = X.copy()
+    subjects = np.asarray(subjects)
+    for s in np.unique(subjects):
+        m = subjects == s
+        xs = X[m]
+        med = np.median(xs, axis=(0, 2), keepdims=True)
+        q1, q3 = np.percentile(xs, [25, 75], axis=(0, 2), keepdims=True)
+        iqr = np.where((q3 - q1) > 1e-8, q3 - q1, 1.0)
+        X[m] = np.clip((xs - med) / iqr, -clip, clip)
+    return X
+
+
+def hybrid_normalise(X, subjects):
+    """Raw channels (windows x C x time) -> (windows x 3C x time):
+      * C channels of per-window z-scored signal (the shape, as in the default deep normalisation),
+      * 2C constant channels with the window's mean and log-SD of every channel, z-scored within
+        the subject (the level relative to that person's own average, which per-window z-scoring
+        throws away). No labels are used."""
+    mu, sd = X.mean(2, keepdims=True), X.std(2, keepdims=True)
+    shape = ((X - mu) / (sd + 1e-6)).astype(np.float32)
+    level = np.concatenate([mu[:, :, 0], np.log(sd[:, :, 0] + 1e-6)], axis=1)
+    level = per_subject_zscore(level, subjects).astype(np.float32)
+    level = np.broadcast_to(level[:, :, None], (len(X), level.shape[1], X.shape[2]))
+    return np.concatenate([shape, level], axis=1)
+
+
 def feature_columns(df, modality):
     """Feature columns for a modality: wrist, chest, combined or wrist-no<SIGNAL> ablations
-    (an optional '-subjnorm' suffix selects the same columns)."""
+    (an optional normalisation suffix such as '-subjnorm' selects the same columns)."""
     modality, _ = split_modality(modality)
     cols = [c for c in df.columns if c[:2] in ("w_", "c_")]
     if modality == "wrist":

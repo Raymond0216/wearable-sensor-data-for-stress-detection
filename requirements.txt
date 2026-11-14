@@ -1,8 +1,9 @@
 numpy>=1.26,<2.3
 pandas>=2.0
 scipy>=1.11
-scikit-learn>=1.4
+scikit-learn>=1.4,<1.11   # classical.py uses SVC(probability=True): deprecated in 1.9, removed in 1.11
 xgboost>=2.0
+joblib>=1.3               # imported directly by preprocessing.py and classical.py
 matplotlib>=3.8
 seaborn>=0.13
 neurokit2>=0.2.7
