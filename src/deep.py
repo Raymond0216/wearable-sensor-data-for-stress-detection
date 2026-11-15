@@ -1,5 +1,5 @@
-"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer) on raw 32 Hz signals,
-LOSO-CV.
+"""End-to-end deep models (BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer) on raw 32 Hz
+signals, LOSO-CV.
 
 Normalisation of the raw channels (see config.NORM_VARIANTS):
   * default modalities ('wrist', ...): per-window z-score (DL_CONFIG['window_norm']=True) or
@@ -7,7 +7,10 @@ Normalisation of the raw channels (see config.NORM_VARIANTS):
   * '-trainnorm':  channel z-score with training-subject statistics, whatever window_norm says;
   * '-subjnorm':   channel z-score within each subject (all of its windows, no labels);
   * '-robustnorm': as -subjnorm with median / IQR and clipping;
-  * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels."""
+  * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels.
+
+Seed ensembles: run_experiment(..., n_seeds=N) trains N copies per fold (different seeds), averages
+their probabilities and saves the run as '<model>-ens<N>'. n_seeds=1 is the plain single model."""
 import copy
 import json
 import time
@@ -31,6 +34,27 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 def conv_block(c_in, c_out, k, pool, dropout=0.1):
     return nn.Sequential(nn.Conv1d(c_in, c_out, k, padding=k // 2), nn.BatchNorm1d(c_out),
                          nn.ReLU(), nn.MaxPool1d(pool), nn.Dropout(dropout))
+
+
+class BiLSTM(nn.Module):
+    """A BiLSTM without any convolution: the 1D-CNN+BiLSTM with its learned conv stem replaced by a
+    fixed summary - the mean and SD of every channel in each 0.25 s segment (1920 samples -> 240
+    steps at 4 Hz, the native rate of EDA / TEMP) - then a 2-layer BiLSTM and the same attention
+    pooling. Comparing it with the 1D-CNN+BiLSTM shows what the conv stem contributes."""
+
+    def __init__(self, c_in, n_classes, dropout=0.3, hidden=64, seg=8, n_layers=2):
+        super().__init__()
+        self.seg = seg
+        self.lstm = nn.LSTM(2 * c_in, hidden, num_layers=n_layers, batch_first=True,
+                            bidirectional=True, dropout=0.1)
+        self.attn = nn.Linear(2 * hidden, 1)
+        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(2 * hidden, n_classes))
+
+    def forward(self, x):
+        seg = x.unfold(-1, self.seg, self.seg)                     # (batch, channels, 240, seg)
+        h, _ = self.lstm(torch.cat([seg.mean(-1), seg.std(-1)], 1).transpose(1, 2))
+        w = torch.softmax(self.attn(h), dim=1)
+        return self.head((w * h).sum(1))
 
 
 class CNNBiLSTM(nn.Module):
@@ -129,7 +153,7 @@ class ConvTransformer(nn.Module):
 
 
 MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet,
-          "conv_transformer": ConvTransformer}
+          "conv_transformer": ConvTransformer, "bilstm": BiLSTM}
 
 
 # --------------------------------------------------------------------------- #
@@ -206,8 +230,9 @@ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEE
     return model, best_f1, best_epoch
 
 
-def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
+def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
     X_all, y_lab, subj, t_start = data
+    save_name = name if n_seeds == 1 else f"{name}{C.ENSEMBLE_TAG}{n_seeds}"
     X = X_all[:, P.channel_indices(modality)]          # fancy indexing -> a copy, safe to modify
     variant = P.split_modality(modality)[1]
     # The three variants below normalise with each subject's own windows (no labels) and replace
@@ -240,24 +265,44 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
         Xtr, Xva, Xte = to_t(X[tr]), to_t(X[va]), to_t(X[te])
         ytr = torch.tensor(y[tr], device=DEVICE)
         yva = torch.tensor(y[va], device=DEVICE)
-        model, val_f1, epoch = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg, seed=C.SEED + test)
-        temp = E.fit_temperature(predict_logits(model, Xva), y[va])
-        logits = predict_logits(model, Xte)
+        if n_seeds == 1:
+            model, val_f1, epoch = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg, seed=C.SEED + test)
+            logits_va, logits = predict_logits(model, Xva), predict_logits(model, Xte)
+            extra = {}
+            del model
+        else:
+            # seed ensemble: member 0 uses the single-model seed; average the members' probabilities
+            p_va, p_te, epochs, f1_members = [], [], [], []
+            for k in range(n_seeds):
+                model, _, ep = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg,
+                                           seed=C.SEED + test + 1000 * k)
+                lv, lt = predict_logits(model, Xva), predict_logits(model, Xte)
+                p_va.append(E.apply_temperature(lv, 1.0)); p_te.append(E.apply_temperature(lt, 1.0))
+                epochs.append(int(ep))
+                f1_members.append(float(f1_score(y[te], lt.argmax(1), average="macro")))
+                del model
+            logits_va = E.proba_to_logits(np.mean(p_va, axis=0))
+            logits = E.proba_to_logits(np.mean(p_te, axis=0))
+            val_f1 = f1_score(y[va], logits_va.argmax(1), average="macro")
+            epoch = float(np.mean(epochs))
+            extra = {"best_epoch_per_seed": epochs, "test_macro_f1_per_seed": f1_members}
+        temp = E.fit_temperature(logits_va, y[va])
         records.append({"subject": subj[te], "t_start": t_start[te], "y_true": y[te],
                         "proba_raw": E.apply_temperature(logits, 1.0),
                         "proba_cal": E.apply_temperature(logits, temp)})
         f1_te = f1_score(y[te], logits.argmax(1), average="macro")
         infos.append({"test": int(test), "val": [int(v) for v in val], "best_epoch": epoch,
-                      "val_macro_f1": float(val_f1), "test_macro_f1": float(f1_te), "temperature": temp})
-        print(f"    S{test:<2d} best_epoch={epoch:2d} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}")
-        del Xtr, Xva, Xte, model
+                      "val_macro_f1": float(val_f1), "test_macro_f1": float(f1_te), "temperature": temp,
+                      **extra})
+        print(f"    S{test:<2d} best_epoch={epoch:4.3g} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}")
+        del Xtr, Xva, Xte
         torch.cuda.empty_cache()
-    preds = E.save_predictions(records, name, task, modality)
-    with open(C.PRED_DIR / f"{name}__{task}__{modality}__folds.json", "w") as f:
+    preds = E.save_predictions(records, save_name, task, modality)
+    with open(C.PRED_DIR / f"{save_name}__{task}__{modality}__folds.json", "w") as f:
         json.dump(infos, f, indent=1)
     pcols = [c for c in preds.columns if c.startswith("p_cal_")]
     m = E.compute_metrics(preds.y_true.values, preds[pcols].values)
-    print(f"[deep] {name:11s} {task:6s} {modality:13s} pooled macro-F1={m['macro_f1']:.3f} "
+    print(f"[deep] {save_name:11s} {task:6s} {modality:13s} pooled macro-F1={m['macro_f1']:.3f} "
           f"bal-acc={m['balanced_acc']:.3f} ({time.time() - t0:.0f}s)")
     return preds
 
@@ -276,26 +321,30 @@ def load_data(log_eda=True):
 
 
 def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
-        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS,
-        norms=None):
+        ablation_models=C.ABLATION_DEEP_MODELS, cfg=C.DL_CONFIG,
+        subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS, norms=None, n_seeds=1, only_ablation=False):
     """norms: which normalisations to run for every model, e.g. ("hybrid",) or ("default", "trainnorm").
     None keeps the standard behaviour: "default" for every model plus "subjnorm" for the models in
-    subject_norm_models. Ablations belong to the default normalisation and run only when it is included."""
+    subject_norm_models. Ablations belong to the default normalisation and run only when it is included.
+    n_seeds > 1 trains a seed ensemble (saved as "<model>-ens<N>"); only_ablation skips everything
+    except the leave-one-wrist-signal-out runs."""
     C.ensure_dirs()
     print(f"[deep] device: {DEVICE}")
     data = load_data()
     for task in tasks:
         for name in models:
-            if norms is None:
+            if only_ablation:
+                suffixes = []
+            elif norms is None:
                 suffixes = [""] + ([C.SUBJECT_NORM_SUFFIX] if name in subject_norm_models else [])
             else:
                 suffixes = ["" if n == "default" else f"-{n}" for n in norms]
             for suffix in suffixes:
                 for modality in modalities:
                     print(f"[deep] {name} / {task} / {modality}{suffix}")
-                    run_experiment(name, task, modality + suffix, data, cfg)
-        if norms is None or "default" in norms:
+                    run_experiment(name, task, modality + suffix, data, cfg, n_seeds)
+        if only_ablation or norms is None or "default" in norms:
             for name in ablation_models:
                 for sig in C.WRIST_SIGNAL_GROUPS:
                     print(f"[deep] {name} / {task} / wrist-no{sig}")
-                    run_experiment(name, task, f"wrist-no{sig}", data, cfg)
+                    run_experiment(name, task, f"wrist-no{sig}", data, cfg, n_seeds)

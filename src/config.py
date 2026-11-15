@@ -58,7 +58,17 @@ NORM_VARIANTS = ("subjnorm", "robustnorm", "hybrid", "trainnorm")
 CALIBRATION_VARIANTS = ("subjnorm", "robustnorm", "hybrid")
 CLASSICAL_NORM_VARIANTS = ("subjnorm",)
 SUBJECT_NORM_SUFFIX = "-subjnorm"
-SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that get "-subjnorm" in a default run (compute cost)
+# Deep models that get "-subjnorm" in a default run (the others only on request, to limit compute)
+SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm", "conv_transformer")
+
+# Models that get the leave-one-wrist-signal-out ablation
+ABLATION_CLASSICAL_MODELS = ("xgb",)
+ABLATION_DEEP_MODELS = ("cnn_bilstm", "conv_transformer")
+
+# Seed ensembles: with --seeds N (N > 1) every LOSO fold trains N copies of a deep model with
+# different seeds and averages their probabilities. The run is saved under "<model>-ens<N>"
+# (e.g. "conv_transformer-ens3"), so single-seed results are kept and both appear in the tables.
+ENSEMBLE_TAG = "-ens"
 
 # Deep-learning hyper-parameters
 DL_CONFIG = {

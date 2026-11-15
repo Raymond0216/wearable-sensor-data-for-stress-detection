@@ -115,11 +115,20 @@ def run_experiment(name, task, modality, df, n_jobs=-1):
 
 
 def run(models=("rf", "xgb", "svm"), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
-        ablation_models=("xgb",), n_jobs=-1, subject_norm=True, norms=None):
+        ablation_models=C.ABLATION_CLASSICAL_MODELS, n_jobs=-1, subject_norm=True, norms=None,
+        only_ablation=False):
     """norms: which normalisations to run, e.g. ("default", "subjnorm") or ("subjnorm",).
     None keeps the standard behaviour: "default", plus "subjnorm" when subject_norm=True.
-    Ablations belong to the default normalisation and run only when it is included."""
+    Ablations belong to the default normalisation and run only when it is included;
+    only_ablation runs nothing but the ablations."""
     C.ensure_dirs()
+    if only_ablation:
+        df = P.load_features()
+        for task in tasks:
+            for name in ablation_models:
+                for sig in C.WRIST_SIGNAL_GROUPS:
+                    run_experiment(name, task, f"wrist-no{sig}", df, n_jobs)
+        return
     if norms is None:
         norms = ["default"] + (["subjnorm"] if subject_norm else [])
     skipped = [n for n in norms if n != "default" and n not in C.CLASSICAL_NORM_VARIANTS]

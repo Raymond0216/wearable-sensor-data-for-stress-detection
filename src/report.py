@@ -15,11 +15,29 @@ from . import evaluation as E
 from . import preprocessing as P
 
 NAMES = {"rf": "Random Forest", "xgb": "XGBoost", "svm": "SVM",
-         "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer",
+         "bilstm": "BiLSTM", "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer",
          "conv_transformer": "Conv-Transformer"}
 FAMILY = {"rf": "classical", "xgb": "classical", "svm": "classical",
-          "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep", "conv_transformer": "deep"}
+          "bilstm": "deep", "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep",
+          "conv_transformer": "deep"}
 MAIN_MODALITIES = ["wrist", "chest", "combined", "late-fusion"]
+
+
+def _base(model):
+    """'conv_transformer-ens3' -> 'conv_transformer' (seed ensembles are saved as '<model>-ens<N>')."""
+    return model.split(C.ENSEMBLE_TAG)[0]
+
+
+def _label(model):
+    """Display name, e.g. 'Conv-Transformer' or 'Conv-Transformer ×3' for a 3-seed ensemble."""
+    base, _, n = model.partition(C.ENSEMBLE_TAG)
+    return NAMES[base] + (f" ×{n}" if n else "")
+
+
+def _order(model):
+    """Sort key: the order of NAMES, an ensemble directly after its single model."""
+    base, _, n = model.partition(C.ENSEMBLE_TAG)
+    return list(NAMES).index(base) + (int(n) / 1000 if n else 0.0)
 METRICS = ["macro_f1", "balanced_acc", "accuracy", "auroc", "auprc", "ece", "brier"]
 
 
@@ -40,7 +58,7 @@ def load_predictions():
     exps = {}
     for f in sorted(C.PRED_DIR.glob("*__*__*.csv")):
         model, task, modality = f.stem.split("__")
-        if model in NAMES:
+        if _base(model) in NAMES:
             exps[(model, task, modality)] = pd.read_csv(f)
     # late fusion = average of wrist-only and chest-only probabilities (also within each
     # normalisation variant, e.g. wrist-subjnorm + chest-subjnorm -> late-fusion-subjnorm)
@@ -69,7 +87,7 @@ def per_subject_metrics(exps):
             y = g.y_true.values
             m = E.compute_metrics(y, _proba(g, "cal"))
             m["ece_uncalibrated"] = E.expected_calibration_error(y, _proba(g, "raw"))
-            rows.append({"model": model, "family": FAMILY[model], "task": task,
+            rows.append({"model": model, "family": FAMILY[_base(model)], "task": task,
                          "modality": modality, "subject": s, **m})
     ps = pd.DataFrame(rows)
     ps["experiment"] = ps.model + "|" + ps.modality
@@ -82,7 +100,7 @@ def summary_table(exps, ps):
     pooled = []
     for (model, task, modality), df in exps.items():
         m = E.compute_metrics(df.y_true.values, _proba(df, "cal"))
-        pooled.append({"task": task, "modality": modality, "family": FAMILY[model], "model": model,
+        pooled.append({"task": task, "modality": modality, "family": FAMILY[_base(model)], "model": model,
                        **{f"pooled_{k}": v for k, v in m.items() if k in METRICS}})
     out = agg.reset_index().merge(pd.DataFrame(pooled), on=["task", "modality", "family", "model"])
     out.to_csv(C.TABLE_DIR / "results_summary.csv", index=False)
@@ -99,10 +117,10 @@ def write_markdown(summary, path):
                   "| Modality | Model | Macro-F1 | Bal. acc | AUROC | AUPRC | ECE (raw→cal) | Brier |",
                   "|---|---|---|---|---|---|---|---|"]
         order = {m: i for i, m in enumerate(MAIN_MODALITIES)}
-        s = s.assign(_o=s.modality.map(lambda m: order.get(m, 10)), _n=s.model.map(list(NAMES).index))
+        s = s.assign(_o=s.modality.map(lambda m: order.get(m, 10)), _n=s.model.map(_order))
         for _, r in s.sort_values(["_o", "modality", "_n"]).iterrows():
             f = lambda k: f"{r[k + '_mean']:.3f} ± {r[k + '_std']:.3f}"
-            lines.append(f"| {r.modality} | {NAMES[r.model]} | {f('macro_f1')} | {f('balanced_acc')} | "
+            lines.append(f"| {r.modality} | {_label(r.model)} | {f('macro_f1')} | {f('balanced_acc')} | "
                          f"{f('auroc')} | {f('auprc')} | {r.ece_uncalibrated_mean:.3f}→{r.ece_mean:.3f} | "
                          f"{r.brier_mean:.3f} |")
     path.write_text("# Results summary\n" + "\n".join(lines) + "\n", encoding="utf-8")
@@ -154,8 +172,8 @@ def plot_main_comparison(ps):
         d = ps[(ps.task == task) & ps.modality.isin(MAIN_MODALITIES)].copy()
         if d.empty:
             continue
-        d["Model"] = d.model.map(NAMES)
-        order = [NAMES[m] for m in NAMES if m in d.model.unique()]
+        d["Model"] = d.model.map(_label)
+        order = [_label(m) for m in sorted(d.model.unique(), key=_order)]
         fig, ax = plt.subplots(figsize=(11, 4.5))
         sns.barplot(data=d, x="Model", y="macro_f1", hue="modality", order=order,
                     hue_order=[m for m in MAIN_MODALITIES if m in d.modality.unique()],
@@ -170,7 +188,7 @@ def plot_main_comparison(ps):
 def plot_confusions(exps, modality="wrist"):
     for task in C.TASKS:
         keys = [k for k in exps if k[1] == task and k[2] == modality]
-        keys.sort(key=lambda k: list(NAMES).index(k[0]))
+        keys.sort(key=lambda k: _order(k[0]))
         if not keys:
             continue
         labels = C.CLASS_NAMES[task]
@@ -180,14 +198,14 @@ def plot_confusions(exps, modality="wrist"):
             cm = confusion_matrix(df.y_true, _proba(df).argmax(1), labels=range(len(labels)), normalize="true")
             sns.heatmap(cm, annot=True, fmt=".2f", cmap="Blues", vmin=0, vmax=1, cbar=False, ax=ax,
                         xticklabels=labels, yticklabels=labels)
-            ax.set_title(NAMES[k[0]], fontsize=10); ax.set_xlabel("Predicted"); ax.set_ylabel("True")
+            ax.set_title(_label(k[0]), fontsize=10); ax.set_xlabel("Predicted"); ax.set_ylabel("True")
         fig.suptitle(f"Pooled LOSO confusion matrices (row-normalised) — {task}, {modality}")
         _save(fig, f"results_confusion_{task}_{modality}.png")
 
 
 def plot_reliability(exps, modality="wrist"):
     for task in C.TASKS:
-        keys = sorted([k for k in exps if k[1] == task and k[2] == modality], key=lambda k: list(NAMES).index(k[0]))
+        keys = sorted([k for k in exps if k[1] == task and k[2] == modality], key=lambda k: _order(k[0]))
         if not keys:
             continue
         fig, axes = plt.subplots(1, len(keys), figsize=(3.4 * len(keys), 3.4), squeeze=False)
@@ -201,7 +219,7 @@ def plot_reliability(exps, modality="wrist"):
                         label=f"{'uncalibrated' if kind == 'raw' else 'temp-scaled'} ECE={ece:.3f}")
             ax.plot([0, 1], [0, 1], "k--", lw=0.8)
             ax.set_xlim(0, 1); ax.set_ylim(0, 1)
-            ax.set_title(NAMES[k[0]], fontsize=10); ax.set_xlabel("Confidence"); ax.set_ylabel("Accuracy")
+            ax.set_title(_label(k[0]), fontsize=10); ax.set_xlabel("Confidence"); ax.set_ylabel("Accuracy")
             ax.legend(fontsize=7, loc="upper left")
         fig.suptitle(f"Reliability diagrams — {task}, {modality}")
         _save(fig, f"results_reliability_{task}_{modality}.png")
@@ -210,15 +228,15 @@ def plot_reliability(exps, modality="wrist"):
 def selective_prediction(exps, modality="wrist"):
     rows = []
     for task in C.TASKS:
-        keys = sorted([k for k in exps if k[1] == task and k[2] == modality], key=lambda k: list(NAMES).index(k[0]))
+        keys = sorted([k for k in exps if k[1] == task and k[2] == modality], key=lambda k: _order(k[0]))
         if not keys:
             continue
         fig, ax = plt.subplots(figsize=(6, 4))
         for k in keys:
             df = exps[k]
             cur = E.selective_curve(df.y_true.values, _proba(df))
-            ax.plot(cur.coverage, cur.macro_f1, "o-", ms=3, label=NAMES[k[0]],
-                    ls="-" if FAMILY[k[0]] == "classical" else "--")
+            ax.plot(cur.coverage, cur.macro_f1, "o-", ms=3, label=_label(k[0]),
+                    ls="-" if FAMILY[_base(k[0])] == "classical" else "--")
             rows.append(cur.assign(model=k[0], task=task, modality=modality))
         ax.invert_xaxis()
         ax.set_xlabel("Coverage (fraction of windows not deferred)"); ax.set_ylabel("Macro-F1 on retained windows")
@@ -236,7 +254,7 @@ def plot_per_subject(ps):
         d = ps[(ps.task == task) & ps.modality.isin(["wrist", "chest"])]
         if d.empty:
             continue
-        d = d.assign(exp=d.model.map(NAMES) + " (" + d.modality + ")")
+        d = d.assign(exp=d.model.map(_label) + " (" + d.modality + ")")
         wide = d.pivot(index="exp", columns="subject", values="macro_f1")
         wide = wide.loc[wide.mean(1).sort_values(ascending=False).index]
         fig, ax = plt.subplots(figsize=(12, 0.45 * len(wide) + 1.5))
@@ -267,8 +285,9 @@ def plot_ablation(ps):
     tasks = ab.task.unique()
     fig, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 4), squeeze=False)
     for ax, task in zip(axes[0], tasks):
-        a = ab[ab.task == task].assign(Model=lambda x: x.model.map(NAMES))
-        sns.barplot(data=a, x="dropped", y="delta_mean", hue="Model", ax=ax, palette="Set1")
+        a = ab[ab.task == task].assign(Model=lambda x: x.model.map(_label))
+        sns.barplot(data=a, x="dropped", y="delta_mean", hue="Model", ax=ax, palette="Set1",
+                    hue_order=[_label(m) for m in sorted(a.model.unique(), key=_order)])
         ax.axhline(0, color="k", lw=0.8)
         ax.set_xlabel("Wrist signal removed"); ax.set_ylabel("Δ macro-F1 vs all wrist signals")
         ax.set_title(f"Leave-one-signal-out ablation — {task}")
@@ -301,18 +320,19 @@ def plot_normalisation(ps):
     nc.to_csv(C.TABLE_DIR / "normalisation_comparison.csv", index=False)
     tasks = list(nc.task.unique())
     variants = [v for v in C.NORM_VARIANTS if v in nc.variant.unique()]
-    palette = dict(zip(NAMES.values(), sns.color_palette("Set2", len(NAMES))))   # same colour per model
+    models = sorted(nc.model.unique(), key=_order)
+    palette = dict(zip([_label(m) for m in models], sns.color_palette("Set2", len(models))))   # same colour per model
     fig, axes = plt.subplots(len(variants), len(tasks), figsize=(6 * len(tasks), 3.6 * len(variants)),
                              squeeze=False)
     for i, v in enumerate(variants):
         for j, task in enumerate(tasks):
             ax = axes[i, j]
-            s = nc[(nc.task == task) & (nc.variant == v)].assign(Model=lambda x: x.model.map(NAMES))
+            s = nc[(nc.task == task) & (nc.variant == v)].assign(Model=lambda x: x.model.map(_label))
             if s.empty:
                 ax.set_axis_off()
                 continue
             order = [m for m in MAIN_MODALITIES if m in s.modality.unique()]
-            hue_order = [n for n in NAMES.values() if n in s.Model.unique()]
+            hue_order = [_label(m) for m in models if m in s.model.unique()]
             sns.barplot(data=s, x="modality", y="delta_mean", hue="Model", order=order,
                         hue_order=hue_order, ax=ax, palette=palette)
             ax.axhline(0, color="k", lw=0.8)
@@ -330,7 +350,7 @@ def validation_summary():
     rows = []
     for f in sorted(C.PRED_DIR.glob("*__*__*__folds.json")):
         model, task, modality, _ = f.stem.split("__")
-        if model not in NAMES:
+        if _base(model) not in NAMES:
             continue
         d = pd.DataFrame(json.loads(f.read_text()))
         row = {"task": task, "model": model, "modality": modality, "n_folds": len(d),
@@ -395,9 +415,9 @@ def error_analysis(exps, ps, modality="wrist"):
     pos = pd.concat(pos_rows, ignore_index=True)
     pos.to_csv(C.TABLE_DIR / f"error_by_position_{modality}.csv", index=False)
     for task in pos.task.unique():
-        p = pos[pos.task == task].assign(Model=lambda x: x.model.map(NAMES))
+        p = pos[pos.task == task].assign(Model=lambda x: x.model.map(_label))
         g = sns.catplot(data=p, x="position", y="err", hue="Model", col="condition", kind="point",
-                        height=3.5, aspect=1.1, dodge=0.3)
+                        height=3.5, aspect=1.1, dodge=0.3 if p.Model.nunique() > 1 else False)
         g.set_axis_labels("Position of window within condition block", "Error rate")
         g.figure.suptitle(f"Where do errors happen? — {task}, {modality}", y=1.04)
         g.figure.savefig(C.FIG_DIR / f"results_error_by_position_{task}_{modality}.png", dpi=150, bbox_inches="tight")

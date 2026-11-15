@@ -7,7 +7,7 @@ Pipeline stages
   preprocess  filter / decompose / resample signals, cut 60 s windows (5 s step), extract features
   eda         exploratory data analysis figures and tables
   classical   Random Forest, XGBoost, SVM on hand-crafted features (strict 15-fold LOSO)
-  deep        1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer on raw 32 Hz signals (strict 15-fold LOSO)
+  deep        BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer on raw 32 Hz signals (strict 15-fold LOSO)
   evaluate    metrics, calibration, selective prediction, Wilcoxon-Holm tests, ablations, SHAP
   all         run every stage in order
 
@@ -29,6 +29,10 @@ Examples
   python main.py deep --models conv_transformer --modalities wrist          # only the new model
   python main.py deep --models cnn_bilstm --norms hybrid trainnorm          # only new variants
   python main.py deep --models tcn --results-dir results_trial --epochs 30  # leave results/ untouched
+  python main.py deep --models bilstm                                       # only the BiLSTM (no conv stem)
+  python main.py deep --models conv_transformer --only-ablation             # only wrist-no<SIGNAL> runs
+  python main.py deep --models conv_transformer --modalities wrist --seeds 3 --no-ablation --norms default
+                                                # 3-seed ensemble, saved as "conv_transformer-ens3"
 """
 import argparse
 import copy
@@ -48,8 +52,12 @@ def parse_args():
     p.add_argument("--tasks", nargs="+", default=list(C.TASKS), choices=list(C.TASKS))
     p.add_argument("--modalities", nargs="+", default=ALL_MODALITIES, choices=ALL_MODALITIES)
     p.add_argument("--models", nargs="+", default=None,
-                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer")
+                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer bilstm")
     p.add_argument("--no-ablation", action="store_true", help="skip leave-one-wrist-signal-out runs")
+    p.add_argument("--only-ablation", action="store_true",
+                   help="run only the leave-one-wrist-signal-out runs of the selected models")
+    p.add_argument("--seeds", type=int, default=1,
+                   help="deep: train N seeds per fold and average them (saved as '<model>-ens<N>')")
     p.add_argument("--no-subject-norm", action="store_true",
                    help="skip the per-subject normalisation ('-subjnorm') runs")
     p.add_argument("--norms", nargs="+", default=None, choices=ALL_NORMS,
@@ -84,10 +92,11 @@ def main():
     if "classical" in stages:
         from src import classical
         models = [m for m in (args.models or classical.GRIDS) if m in classical.GRIDS]
-        ablation = () if args.no_ablation else tuple(m for m in ("xgb",) if m in models)
+        ablation = () if args.no_ablation else tuple(m for m in C.ABLATION_CLASSICAL_MODELS if m in models)
         classical.run(models=models, tasks=args.tasks, modalities=args.modalities,
                       ablation_models=ablation, n_jobs=args.n_jobs,
-                      subject_norm=not args.no_subject_norm, norms=norms)
+                      subject_norm=not args.no_subject_norm, norms=norms,
+                      only_ablation=args.only_ablation)
 
     if "deep" in stages:
         from src import deep
@@ -98,9 +107,10 @@ def main():
             for override in cfg.get("model_overrides", {}).values():     # --epochs wins for every model
                 override.pop("max_epochs", None)
         sn_models = () if args.no_subject_norm else tuple(m for m in C.SUBJECT_NORM_DEEP_MODELS if m in models)
-        ablation = () if args.no_ablation else tuple(m for m in ("cnn_bilstm",) if m in models)
+        ablation = () if args.no_ablation else tuple(m for m in C.ABLATION_DEEP_MODELS if m in models)
         deep.run(models=models, tasks=args.tasks, modalities=args.modalities,
-                 ablation_models=ablation, cfg=cfg, subject_norm_models=sn_models, norms=norms)
+                 ablation_models=ablation, cfg=cfg, subject_norm_models=sn_models, norms=norms,
+                 n_seeds=args.seeds, only_ablation=args.only_ablation)
 
     if "evaluate" in stages:
         from src import report

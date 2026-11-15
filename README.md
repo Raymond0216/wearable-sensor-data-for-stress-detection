@@ -30,8 +30,8 @@ python main.py evaluate       # tables + figures in results/
 ```
 
 Useful options: `--tasks binary 3class`, `--modalities wrist chest combined`,
-`--models xgb cnn_bilstm`, `--norms hybrid trainnorm`, `--no-ablation`, `--no-subject-norm`,
-`--epochs 30`, `--results-dir results_trial`.
+`--models xgb cnn_bilstm`, `--norms hybrid trainnorm`, `--seeds 3`, `--no-ablation`, `--only-ablation`,
+`--no-subject-norm`, `--epochs 30`, `--results-dir results_trial`.
 
 ### Running only part of the experiments
 
@@ -43,12 +43,19 @@ new experiments without touching finished ones:
 python main.py deep --models conv_transformer                       # only the new model
 python main.py deep --models cnn_bilstm --norms hybrid trainnorm    # only these normalisation variants
 python main.py deep --models tcn transformer --norms subjnorm       # -subjnorm for the other deep models
+python main.py deep --models conv_transformer --only-ablation       # only the wrist-no<SIGNAL> ablations
+python main.py deep --models conv_transformer cnn_bilstm tcn --modalities wrist \
+               --norms default --no-ablation --seeds 3              # 3-seed ensembles ("<model>-ens3")
 python main.py evaluate                                             # rebuild all tables and figures
 ```
 
 - `--models` limits the stage to those models; ablations run only for a selected model.
 - `--norms` runs exactly the listed normalisations (`default` is the plain `wrist` / `chest` / `combined` run).
   Without `default` in the list, the default runs and the ablations are not repeated.
+- `--only-ablation` runs just the leave-one-wrist-signal-out ablations of the selected models
+  (`ABLATION_CLASSICAL_MODELS` / `ABLATION_DEEP_MODELS` in `src/config.py`: XGBoost, 1D-CNN+BiLSTM, Conv-Transformer).
+- `--seeds N` trains a seed ensemble for the deep models (see *Seed ensembles*); the result is saved under a
+  different name, so the single-seed run is not overwritten.
 - `--results-dir DIR` reads and writes predictions, tables and figures in `DIR` instead of `results/`. Use it
   for trials that change a setting without changing the file name (e.g. editing `DL_CONFIG`), and pass the
   same option to `evaluate`.
@@ -61,7 +68,7 @@ python main.py evaluate                                             # rebuild al
 | Features | 49 wrist + 56 chest features per window: ACC statistics, HR/HRV (from BVP peaks or ECG R-peaks), SCL/SCR, temperature, EMG, respiration | `src/features.py` |
 | EDA | Class balance, session traces, subject variability, effect sizes, PCA, wrist-vs-chest HR agreement, STAI/SAM manipulation check | `src/eda.py` |
 | Classical | RF, XGBoost, SVM (class-weighted) with median imputation + scaling fitted on training subjects; every model × modality is also run with per-subject feature normalisation (see below) | `src/classical.py` |
-| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM is also run with per-subject channel normalisation; further normalisation variants on request (see below) | `src/deep.py` |
+| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM and Conv-Transformer are also run with per-subject channel normalisation and the wrist-signal ablation; further normalisation variants and seed ensembles on request (see below) | `src/deep.py` |
 | Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, normalisation-variant comparison, validation summary, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
 
 **Validation protocol.** Strict 15-fold leave-one-subject-out CV. In each fold, 2 of the 14 training subjects
@@ -96,7 +103,7 @@ which is worth noting as a limitation.
 
 **What runs by default.** `python main.py classical` runs every model × modality with the default and
 `-subjnorm`. `python main.py deep` runs the default for every model and `-subjnorm` only for the models in
-`SUBJECT_NORM_DEEP_MODELS` (1D-CNN+BiLSTM), to limit GPU time. `--no-subject-norm` skips `-subjnorm`;
+`SUBJECT_NORM_DEEP_MODELS` (1D-CNN+BiLSTM and Conv-Transformer), to limit GPU time. `--no-subject-norm` skips `-subjnorm`;
 `--norms` chooses the list explicitly (see *Running only part of the experiments*).
 
 ## Conv-Transformer
@@ -115,6 +122,21 @@ unchanged, so both appear in the results and can be compared.
 The training settings are in `DL_CONFIG["model_overrides"]` (`src/config.py`); models without an entry there
 train exactly as before, so existing 1D-CNN+BiLSTM / TCN / Transformer results stay valid.
 
+Like the 1D-CNN+BiLSTM, the Conv-Transformer gets the leave-one-wrist-signal-out ablation and the `-subjnorm`
+variant in a default `python main.py deep` run.
+
+## Seed ensembles
+
+Deep models are trained once per fold by default (seed = `SEED` + test subject). With `--seeds N` (N > 1)
+every fold trains N copies with different seeds and averages their predicted probabilities; temperature
+scaling is then fitted on the averaged validation probabilities. The run is saved as `<model>-ens<N>`
+(e.g. `conv_transformer-ens3`, shown as "Conv-Transformer ×3"), next to the single-seed run. The
+`*__folds.json` file of an ensemble also stores each member's test macro-F1 (`test_macro_f1_per_seed`),
+which shows how much a single run varies with the seed.
+
+An ensemble is a different (usually slightly better and more stable) method than a single model, so compare
+ensembles with ensembles: run `--seeds N` for every deep model that is compared.
+
 ## Choosing between variants
 
 With 15 subjects, picking the variant with the best LOSO *test* score amounts to tuning on the test set.
@@ -132,3 +154,4 @@ report every variant that was tried, and keep the test scores for the final comp
   - `wilcoxon_holm_tests.csv` — includes one family per variant, e.g. `subjnorm-vs-default@each-model`
 - `results/figures/` — EDA and results figures, including `results_normalisation.png` (replaces `results_subject_norm.png`)
 - `results/predictions/` — out-of-fold probabilities for every model / task / modality
+  (file name `{model}__{task}__{modality}.csv`; seed ensembles use `{model}-ens{N}`)
