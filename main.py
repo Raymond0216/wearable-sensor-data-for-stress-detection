@@ -7,7 +7,8 @@ Pipeline stages
   preprocess  filter / decompose / resample signals, cut 60 s windows (5 s step), extract features
   eda         exploratory data analysis figures and tables
   classical   Random Forest, XGBoost, SVM on hand-crafted features (strict 15-fold LOSO)
-  deep        BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer on raw 32 Hz signals (strict 15-fold LOSO)
+  deep        BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer (with / without self-supervised
+              pre-training) on raw 32 Hz signals (strict 15-fold LOSO)
   evaluate    metrics, calibration, selective prediction, Wilcoxon-Holm tests, ablations, SHAP
   all         run every stage in order
 
@@ -33,6 +34,8 @@ Examples
   python main.py deep --models conv_transformer --only-ablation             # only wrist-no<SIGNAL> runs
   python main.py deep --models conv_transformer --modalities wrist --seeds 3 --no-ablation --norms default
                                                 # 3-seed ensemble, saved as "conv_transformer-ens3"
+  python main.py deep --models conv_transformer_ssl --modalities wrist --no-ablation
+                                                # Conv-Transformer with self-supervised pre-training
 """
 import argparse
 import copy
@@ -52,7 +55,8 @@ def parse_args():
     p.add_argument("--tasks", nargs="+", default=list(C.TASKS), choices=list(C.TASKS))
     p.add_argument("--modalities", nargs="+", default=ALL_MODALITIES, choices=ALL_MODALITIES)
     p.add_argument("--models", nargs="+", default=None,
-                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer bilstm")
+                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer "
+                        "bilstm conv_transformer_ssl")
     p.add_argument("--no-ablation", action="store_true", help="skip leave-one-wrist-signal-out runs")
     p.add_argument("--only-ablation", action="store_true",
                    help="run only the leave-one-wrist-signal-out runs of the selected models")
@@ -106,6 +110,8 @@ def main():
             cfg["max_epochs"] = args.epochs
             for override in cfg.get("model_overrides", {}).values():     # --epochs wins for every model
                 override.pop("max_epochs", None)
+                if "pretrain" in override:                               # ... and caps the pre-training
+                    override["pretrain"]["epochs"] = min(override["pretrain"]["epochs"], args.epochs)
         sn_models = () if args.no_subject_norm else tuple(m for m in C.SUBJECT_NORM_DEEP_MODELS if m in models)
         ablation = () if args.no_ablation else tuple(m for m in C.ABLATION_DEEP_MODELS if m in models)
         deep.run(models=models, tasks=args.tasks, modalities=args.modalities,

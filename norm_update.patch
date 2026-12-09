@@ -1,0 +1,779 @@
+diff --git a/README.md b/README.md
+index 48d7442..ba6edcb 100644
+--- a/README.md
++++ b/README.md
+@@ -25,12 +25,33 @@ python main.py all            # preprocess -> eda -> classical -> deep -> evalua
+ python main.py preprocess     # ~1 min, caches windows/features in data/processed/
+ python main.py eda
+ python main.py classical      # RF / XGBoost / SVM, ~20 min on 12 cores (incl. per-subject normalisation runs)
+-python main.py deep           # 1D-CNN+BiLSTM / TCN / Transformer, GPU recommended
++python main.py deep           # 1D-CNN+BiLSTM / TCN / Transformer / Conv-Transformer, GPU recommended
+ python main.py evaluate       # tables + figures in results/
+ ```
+ 
+ Useful options: `--tasks binary 3class`, `--modalities wrist chest combined`,
+-`--models xgb cnn_bilstm`, `--no-ablation`, `--no-subject-norm`, `--epochs 30`.
++`--models xgb cnn_bilstm`, `--norms hybrid trainnorm`, `--no-ablation`, `--no-subject-norm`,
++`--epochs 30`, `--results-dir results_trial`.
++
++### Running only part of the experiments
++
++Re-running an experiment **overwrites** its files in `results/predictions/` (the file name is
++`{model}__{task}__{modality}.csv`), and deep models do not give bit-identical numbers on a GPU. To add
++new experiments without touching finished ones:
++
++```bash
++python main.py deep --models conv_transformer                       # only the new model
++python main.py deep --models cnn_bilstm --norms hybrid trainnorm    # only these normalisation variants
++python main.py deep --models tcn transformer --norms subjnorm       # -subjnorm for the other deep models
++python main.py evaluate                                             # rebuild all tables and figures
++```
++
++- `--models` limits the stage to those models; ablations run only for a selected model.
++- `--norms` runs exactly the listed normalisations (`default` is the plain `wrist` / `chest` / `combined` run).
++  Without `default` in the list, the default runs and the ablations are not repeated.
++- `--results-dir DIR` reads and writes predictions, tables and figures in `DIR` instead of `results/`. Use it
++  for trials that change a setting without changing the file name (e.g. editing `DL_CONFIG`), and pass the
++  same option to `evaluate`.
+ 
+ ## Pipeline
+ 
+@@ -40,43 +61,74 @@ Useful options: `--tasks binary 3class`, `--modalities wrist chest combined`,
+ | Features | 49 wrist + 56 chest features per window: ACC statistics, HR/HRV (from BVP peaks or ECG R-peaks), SCL/SCR, temperature, EMG, respiration | `src/features.py` |
+ | EDA | Class balance, session traces, subject variability, effect sizes, PCA, wrist-vs-chest HR agreement, STAI/SAM manipulation check | `src/eda.py` |
+ | Classical | RF, XGBoost, SVM (class-weighted) with median imputation + scaling fitted on training subjects; every model × modality is also run with per-subject feature normalisation (see below) | `src/classical.py` |
+-| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM is also run with per-subject channel normalisation | `src/deep.py` |
+-| Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, per-subject normalisation comparison, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
++| Deep | 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM is also run with per-subject channel normalisation; further normalisation variants on request (see below) | `src/deep.py` |
++| Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, normalisation-variant comparison, validation summary, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
+ 
+ **Validation protocol.** Strict 15-fold leave-one-subject-out CV. In each fold, 2 of the 14 training subjects
+ are held out for hyper-parameter selection, early stopping and temperature-scaling calibration, so the test
+ subject never influences training. Tasks: 3-class (baseline / stress / amusement) and binary (stress vs non-stress).
+ 
+-## Per-subject normalisation
++## Normalisation variants
+ 
+ People differ a lot in their resting physiology (e.g. skin-conductance level varies several-fold between
+-subjects), and the EDA shows that within-subject stress effects are 2–3× larger than pooled effects. The
+-per-subject variant removes these offsets by z-scoring each feature (classical) or raw channel (deep)
+-**within each subject**, using all of that subject's windows. Modalities with this variant end in
+-`-subjnorm` (e.g. `wrist-subjnorm`, `late-fusion-subjnorm`).
+-
+-| Normalisation | Statistics from | Used by |
++subjects), and the EDA shows that within-subject stress effects are 2–3× larger than pooled effects.
++How the inputs are normalised decides how much of this between-person difference the model sees. A variant
++is selected by a suffix on the modality name (e.g. `wrist-subjnorm`, `late-fusion-hybrid`).
++
++| Name | What is normalised, with which statistics | Models | Uses the test subject's unlabelled signals |
++|---|---|---|---|
++| default (classical) | features, statistics of all training subjects (inside the scikit-learn pipeline) | RF, XGBoost, SVM | no |
++| default (deep) | every 60 s window on its own (`DL_CONFIG["window_norm"]`): keeps signal shape, removes level | all deep | no |
++| `-trainnorm` | raw channels, statistics of the training subjects: keeps level, including between-person offsets | deep | no |
++| `-subjnorm` | every feature / raw channel z-scored within each subject (all its windows) | classical + deep | **yes** |
++| `-robustnorm` | as `-subjnorm` with median / IQR and clipping to ±5, so artefacts cannot inflate a subject's scale | deep | **yes** |
++| `-hybrid` | per-window z-scored signal **plus** constant channels holding each window's mean and log-SD, z-scored within the subject (3× the channels) | deep | **yes** |
++
++For deep models the fair three-way comparison is `-trainnorm` (no handling of between-person differences)
++vs `-subjnorm` / `-robustnorm` (level relative to the person) vs default per-window (shape only);
++`-hybrid` gives the model both shape and person-relative level.
++
++**How to report it.** The held-out subject's *labels* are never used. The three variants marked **yes** do use
++its *unlabelled* signals, which corresponds to a new user who first wears the device for a calibration
++period. Report these results **separately** from the main LOSO results, not as a replacement. Because the
++statistics include all of the subject's windows, the subject's own mix of conditions slightly affects them,
++which is worth noting as a limitation.
++
++**What runs by default.** `python main.py classical` runs every model × modality with the default and
++`-subjnorm`. `python main.py deep` runs the default for every model and `-subjnorm` only for the models in
++`SUBJECT_NORM_DEEP_MODELS` (1D-CNN+BiLSTM), to limit GPU time. `--no-subject-norm` skips `-subjnorm`;
++`--norms` chooses the list explicitly (see *Running only part of the experiments*).
++
++## Conv-Transformer
++
++`conv_transformer` is a second Transformer that is easier to train on 15 subjects. The original
++`transformer` (patch embedding, CLS token, learned positions, 3 layers, shared training settings) is kept
++unchanged, so both appear in the results and can be compared.
++
++| | `transformer` | `conv_transformer` |
+ |---|---|---|
+-| Training-set (default, classical) | all training subjects, inside the scikit-learn pipeline | `wrist`, `chest`, `combined` |
+-| Per-window (default, deep) | each 60 s window on its own (`DL_CONFIG["window_norm"]`) | `wrist`, `chest`, `combined` |
+-| **Per-subject** | each subject's own windows, **no labels** | `*-subjnorm` |
++| Tokens | conv + 0.5 s patches → 120 tokens | the 3-block conv stem of the 1D-CNN+BiLSTM → 60 one-second tokens |
++| Positions / pooling | learned positions, CLS token | fixed sinusoidal positions, mean pooling |
++| Encoder | 3 pre-norm layers | 2 pre-norm layers |
++| Training | lr 1e-3, cosine decay, ≤ 60 epochs, patience 10 | lr 3e-4, 5 warm-up epochs then cosine decay, ≤ 100 epochs, patience 15, no weight decay on normalisation weights and biases |
++
++The training settings are in `DL_CONFIG["model_overrides"]` (`src/config.py`); models without an entry there
++train exactly as before, so existing 1D-CNN+BiLSTM / TCN / Transformer results stay valid.
+ 
+-**How to report it.** The held-out subject's *labels* are never used, but its *unlabelled* signals are, so
+-this corresponds to a new user who first wears the device for a short calibration period. Report these
+-results **separately** from the main LOSO results, not as a replacement. Because the statistics include all
+-of the subject's windows, the subject's own mix of conditions slightly affects its mean, which is worth
+-noting as a limitation.
++## Choosing between variants
+ 
+-- Classical: every model × modality is also run with `-subjnorm` (the pipeline's imputer and scaler are still fitted on training subjects).
+-- Deep: only the models in `SUBJECT_NORM_DEEP_MODELS` (default: 1D-CNN+BiLSTM), to limit GPU time. The per-subject
+-  z-score replaces the per-window / training-set normalisation for these runs.
+-- `--no-subject-norm` skips all of these runs.
++With 15 subjects, picking the variant with the best LOSO *test* score amounts to tuning on the test set.
++`results/tables/validation_summary.csv` lists, for every run, the macro-F1 on the two validation subjects of
++each fold (and, for deep models, the epoch at which training stopped). Choose variants with that table,
++report every variant that was tried, and keep the test scores for the final comparison.
+ 
+ ## Outputs
+ 
+ - `results/results_summary.md` — main results table (mean ± SD over the 15 held-out subjects)
+ - `results/tables/` — per-subject metrics, Wilcoxon-Holm tests, ablations, selective prediction, SHAP importance, EDA tables
+-  - `subject_norm_comparison.csv` — Δ macro-F1 of per-subject normalisation vs default, and how many subjects improved
+-  - `wilcoxon_holm_tests.csv` — includes the family `subjnorm-vs-default@each-model`
+-- `results/figures/` — EDA and results figures, including `results_subject_norm.png`
++  - `normalisation_comparison.csv` — Δ macro-F1 of every normalisation variant vs the default, and how many subjects improved
++    (replaces `subject_norm_comparison.csv`)
++  - `validation_summary.csv` — validation-subject macro-F1 and stopping epoch of every run
++  - `wilcoxon_holm_tests.csv` — includes one family per variant, e.g. `subjnorm-vs-default@each-model`
++- `results/figures/` — EDA and results figures, including `results_normalisation.png` (replaces `results_subject_norm.png`)
+ - `results/predictions/` — out-of-fold probabilities for every model / task / modality
+diff --git a/main.py b/main.py
+index a00ae35..7b950ab 100644
+--- a/main.py
++++ b/main.py
+@@ -7,21 +7,31 @@ Pipeline stages
+   preprocess  filter / decompose / resample signals, cut 60 s windows (5 s step), extract features
+   eda         exploratory data analysis figures and tables
+   classical   Random Forest, XGBoost, SVM on hand-crafted features (strict 15-fold LOSO)
+-  deep        1D-CNN+BiLSTM, TCN, Transformer on raw 32 Hz signals (strict 15-fold LOSO)
++  deep        1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer on raw 32 Hz signals (strict 15-fold LOSO)
+   evaluate    metrics, calibration, selective prediction, Wilcoxon-Holm tests, ablations, SHAP
+   all         run every stage in order
+ 
+-Per-subject normalisation
++Normalisation variants (results are saved under modality names such as "wrist-subjnorm")
+   By default every classical model x modality, and the 1D-CNN+BiLSTM, are also run with
+-  per-subject z-scoring (modality names ending in "-subjnorm"). Use --no-subject-norm to skip.
++  per-subject z-scoring ("-subjnorm"). Use --no-subject-norm to skip.
++  --norms chooses exactly which normalisations to run instead:
++    default     classical: training-set scaling | deep: per-window z-score
++    subjnorm    z-score within each subject (no labels)
++    robustnorm  deep only: median / IQR within each subject, clipped
++    hybrid      deep only: per-window shape + per-subject level channels
++    trainnorm   deep only: training-subject statistics
+ 
+ Examples
+   python main.py all
+   python main.py classical --models xgb rf --tasks binary
+   python main.py deep --models cnn_bilstm --modalities wrist --no-ablation
+   python main.py classical --no-subject-norm
++  python main.py deep --models conv_transformer --modalities wrist          # only the new model
++  python main.py deep --models cnn_bilstm --norms hybrid trainnorm          # only new variants
++  python main.py deep --models tcn --results-dir results_trial --epochs 30  # leave results/ untouched
+ """
+ import argparse
++import copy
+ import warnings
+ 
+ from src import config as C
+@@ -29,6 +39,7 @@ from src import config as C
+ warnings.filterwarnings("ignore", category=UserWarning)
+ 
+ ALL_MODALITIES = ["wrist", "chest", "combined"]
++ALL_NORMS = ["default", *C.NORM_VARIANTS]
+ 
+ 
+ def parse_args():
+@@ -37,10 +48,14 @@ def parse_args():
+     p.add_argument("--tasks", nargs="+", default=list(C.TASKS), choices=list(C.TASKS))
+     p.add_argument("--modalities", nargs="+", default=ALL_MODALITIES, choices=ALL_MODALITIES)
+     p.add_argument("--models", nargs="+", default=None,
+-                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer")
++                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer")
+     p.add_argument("--no-ablation", action="store_true", help="skip leave-one-wrist-signal-out runs")
+     p.add_argument("--no-subject-norm", action="store_true",
+                    help="skip the per-subject normalisation ('-subjnorm') runs")
++    p.add_argument("--norms", nargs="+", default=None, choices=ALL_NORMS,
++                   help="run exactly these normalisations (ablations only run with 'default')")
++    p.add_argument("--results-dir", default=None,
++                   help="write predictions / tables / figures here instead of results/")
+     p.add_argument("--n-jobs", type=int, default=-1, help="parallel LOSO folds for classical models")
+     p.add_argument("--preprocess-jobs", type=int, default=4, help="subjects processed in parallel")
+     p.add_argument("--force", action="store_true", help="re-run preprocessing even if cached")
+@@ -50,7 +65,12 @@ def parse_args():
+ 
+ def main():
+     args = parse_args()
++    if args.results_dir:
++        C.set_results_dir(args.results_dir)
+     C.ensure_dirs()
++    norms = args.norms
++    if norms and args.no_subject_norm:
++        norms = [n for n in norms if n != "subjnorm"]
+     stages = ["preprocess", "eda", "classical", "deep", "evaluate"] if args.stage == "all" else [args.stage]
+ 
+     if "preprocess" in stages:
+@@ -64,20 +84,23 @@ def main():
+     if "classical" in stages:
+         from src import classical
+         models = [m for m in (args.models or classical.GRIDS) if m in classical.GRIDS]
++        ablation = () if args.no_ablation else tuple(m for m in ("xgb",) if m in models)
+         classical.run(models=models, tasks=args.tasks, modalities=args.modalities,
+-                      ablation_models=() if args.no_ablation else ("xgb",), n_jobs=args.n_jobs,
+-                      subject_norm=not args.no_subject_norm)
++                      ablation_models=ablation, n_jobs=args.n_jobs,
++                      subject_norm=not args.no_subject_norm, norms=norms)
+ 
+     if "deep" in stages:
+         from src import deep
+         models = [m for m in (args.models or deep.MODELS) if m in deep.MODELS]
+-        cfg = dict(C.DL_CONFIG)
++        cfg = copy.deepcopy(C.DL_CONFIG)
+         if args.epochs:
+             cfg["max_epochs"] = args.epochs
++            for override in cfg.get("model_overrides", {}).values():     # --epochs wins for every model
++                override.pop("max_epochs", None)
+         sn_models = () if args.no_subject_norm else tuple(m for m in C.SUBJECT_NORM_DEEP_MODELS if m in models)
++        ablation = () if args.no_ablation else tuple(m for m in ("cnn_bilstm",) if m in models)
+         deep.run(models=models, tasks=args.tasks, modalities=args.modalities,
+-                 ablation_models=() if args.no_ablation else ("cnn_bilstm",), cfg=cfg,
+-                 subject_norm_models=sn_models)
++                 ablation_models=ablation, cfg=cfg, subject_norm_models=sn_models, norms=norms)
+ 
+     if "evaluate" in stages:
+         from src import report
+diff --git a/requirements.txt b/requirements.txt
+index 65719c9..7cee95c 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,8 +1,9 @@
+ numpy>=1.26,<2.3
+ pandas>=2.0
+ scipy>=1.11
+-scikit-learn>=1.4
++scikit-learn>=1.4,<1.11   # classical.py uses SVC(probability=True): deprecated in 1.9, removed in 1.11
+ xgboost>=2.0
++joblib>=1.3               # imported directly by preprocessing.py and classical.py
+ matplotlib>=3.8
+ seaborn>=0.13
+ neurokit2>=0.2.7
+diff --git a/src/classical.py b/src/classical.py
+index 62acc90..93ca44e 100644
+--- a/src/classical.py
++++ b/src/classical.py
+@@ -86,9 +86,12 @@ def run_experiment(name, task, modality, df, n_jobs=-1):
+     y = P.task_labels(df.label.values, task)
+     subj, t_start = df.subject.values, df.t_start.values
+     n_classes = len(C.CLASS_NAMES[task])
+-    if P.split_modality(modality)[1]:
++    variant = P.split_modality(modality)[1]
++    if variant == "subjnorm":
+         # per-subject z-score before the pipeline (whose imputer + scaler still use training subjects)
+         X = P.per_subject_zscore(X, subj)
++    elif variant:
++        raise ValueError(f"normalisation variant '{variant}' is only implemented for the deep models")
+     want_shap = modality in ("wrist", "combined")
+     t0 = time.time()
+     out = Parallel(n_jobs=n_jobs)(
+@@ -112,16 +115,26 @@ def run_experiment(name, task, modality, df, n_jobs=-1):
+ 
+ 
+ def run(models=("rf", "xgb", "svm"), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
+-        ablation_models=("xgb",), n_jobs=-1, subject_norm=True):
+-    """subject_norm=True also runs every model x modality with per-subject feature z-scoring."""
++        ablation_models=("xgb",), n_jobs=-1, subject_norm=True, norms=None):
++    """norms: which normalisations to run, e.g. ("default", "subjnorm") or ("subjnorm",).
++    None keeps the standard behaviour: "default", plus "subjnorm" when subject_norm=True.
++    Ablations belong to the default normalisation and run only when it is included."""
+     C.ensure_dirs()
++    if norms is None:
++        norms = ["default"] + (["subjnorm"] if subject_norm else [])
++    skipped = [n for n in norms if n != "default" and n not in C.CLASSICAL_NORM_VARIANTS]
++    if skipped:
++        print(f"[classical] skipping {skipped}: only implemented for the deep models")
++    suffixes = ["" if n == "default" else f"-{n}" for n in norms if n not in skipped]
++    if not suffixes:
++        return
+     df = P.load_features()
+     for task in tasks:
+         for name in models:
+             for modality in modalities:
+-                run_experiment(name, task, modality, df, n_jobs)
+-                if subject_norm:
+-                    run_experiment(name, task, modality + C.SUBJECT_NORM_SUFFIX, df, n_jobs)
+-        for name in ablation_models:
+-            for sig in C.WRIST_SIGNAL_GROUPS:
+-                run_experiment(name, task, f"wrist-no{sig}", df, n_jobs)
++                for suffix in suffixes:
++                    run_experiment(name, task, modality + suffix, df, n_jobs)
++        if "" in suffixes:
++            for name in ablation_models:
++                for sig in C.WRIST_SIGNAL_GROUPS:
++                    run_experiment(name, task, f"wrist-no{sig}", df, n_jobs)
+diff --git a/src/config.py b/src/config.py
+index fb22218..445f088 100644
+--- a/src/config.py
++++ b/src/config.py
+@@ -47,12 +47,18 @@ WRIST_SIGNAL_GROUPS = {
+ # Validation: subjects held out from each LOSO training fold for tuning / early stopping / calibration
+ N_VAL_SUBJECTS = 2
+ 
+-# Per-subject normalisation variant: a modality name ending in this suffix (e.g. "wrist-subjnorm")
+-# z-scores every feature / raw channel within each subject, using all of that subject's windows
+-# and no labels. For the held-out subject this assumes an unlabelled calibration period, so these
+-# results are reported separately from the main LOSO results.
++# Normalisation variants: a modality name ending in "-<variant>" (e.g. "wrist-subjnorm") selects it.
++#   subjnorm    z-score every feature / raw channel within each subject (all its windows, no labels)
++#   robustnorm  deep only: as subjnorm but median / IQR and clipping, robust to motion artefacts
++#   hybrid      deep only: per-window z-scored shape + per-subject z-scored window level as extra channels
++#   trainnorm   deep only: channel z-score with training-subject statistics (no test-subject data)
++# subjnorm, robustnorm and hybrid use the held-out subject's *unlabelled* signals, i.e. they assume a
++# calibration period on a new user, so they are reported separately from the main LOSO results.
++NORM_VARIANTS = ("subjnorm", "robustnorm", "hybrid", "trainnorm")
++CALIBRATION_VARIANTS = ("subjnorm", "robustnorm", "hybrid")
++CLASSICAL_NORM_VARIANTS = ("subjnorm",)
+ SUBJECT_NORM_SUFFIX = "-subjnorm"
+-SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that also get the variant (compute cost)
++SUBJECT_NORM_DEEP_MODELS = ("cnn_bilstm",)   # deep models that get "-subjnorm" in a default run (compute cost)
+ 
+ # Deep-learning hyper-parameters
+ DL_CONFIG = {
+@@ -67,12 +73,28 @@ DL_CONFIG = {
+     # statistics from the training subjects are used instead.
+     "window_norm": True,
+     "early_stop": "loss",   # "loss" or "f1" on the validation subjects
++    # Per-model overrides of the settings above. Models not listed here train exactly as before.
++    #   warmup_epochs       linear learning-rate warm-up before the cosine decay
++    #   no_decay_norm_bias  no weight decay on normalisation weights and biases
++    "model_overrides": {
++        "conv_transformer": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
++                             "no_decay_norm_bias": True},
++    },
+ }
+ 
+ # Evaluation
+ ECE_BINS = 15
+ 
+ 
++def set_results_dir(path):
++    """Write predictions / tables / figures somewhere else (e.g. to try a setting without
++    overwriting results/). Relative paths are taken from the project root."""
++    global RESULTS_DIR, FIG_DIR, TABLE_DIR, PRED_DIR
++    path = Path(path)
++    RESULTS_DIR = path if path.is_absolute() else ROOT / path
++    FIG_DIR, TABLE_DIR, PRED_DIR = RESULTS_DIR / "figures", RESULTS_DIR / "tables", RESULTS_DIR / "predictions"
++
++
+ def ensure_dirs():
+     for d in (PROCESSED_DIR, RESULTS_DIR, FIG_DIR, TABLE_DIR, PRED_DIR):
+         d.mkdir(parents=True, exist_ok=True)
+diff --git a/src/deep.py b/src/deep.py
+index 6dd6e5b..8c181e5 100644
+--- a/src/deep.py
++++ b/src/deep.py
+@@ -1,9 +1,13 @@
+-"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer encoder) on raw 32 Hz signals, LOSO-CV.
++"""End-to-end deep models (1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer) on raw 32 Hz signals,
++LOSO-CV.
+ 
+-Normalisation of the raw channels:
++Normalisation of the raw channels (see config.NORM_VARIANTS):
+   * default modalities ('wrist', ...): per-window z-score (DL_CONFIG['window_norm']=True) or
+     channel z-score with training-subject statistics (window_norm=False);
+-  * '-subjnorm' modalities: channel z-score within each subject (all of its windows, no labels)."""
++  * '-trainnorm':  channel z-score with training-subject statistics, whatever window_norm says;
++  * '-subjnorm':   channel z-score within each subject (all of its windows, no labels);
++  * '-robustnorm': as -subjnorm with median / IQR and clipping;
++  * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels."""
+ import copy
+ import json
+ import time
+@@ -97,7 +101,35 @@ class TransformerEncoderNet(nn.Module):
+         return self.head(self.norm(self.encoder(tok)[:, 0]))
+ 
+ 
+-MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet}
++class ConvTransformer(nn.Module):
++    """The conv stem of the 1D-CNN+BiLSTM (local patterns, 1920 samples -> 60 one-second tokens)
++    followed by a small pre-norm Transformer encoder with fixed sinusoidal positions and mean
++    pooling. Compared with TransformerEncoderNet it has fewer things to learn from 15 subjects:
++    no learned positions, no CLS token, half as many tokens, 2 layers instead of 3."""
++
++    def __init__(self, c_in, n_classes, dropout=0.3, d_model=64, n_heads=4, n_layers=2, max_len=512):
++        super().__init__()
++        self.stem = nn.Sequential(conv_block(c_in, 32, 7, 4), conv_block(32, d_model, 7, 4),
++                                  conv_block(d_model, d_model, 5, 2))        # 1920 -> 60 tokens
++        pos = torch.arange(max_len).unsqueeze(1).float()
++        div = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
++        pe = torch.zeros(max_len, d_model)
++        pe[:, 0::2], pe[:, 1::2] = torch.sin(pos * div), torch.cos(pos * div)
++        self.register_buffer("pos", pe.unsqueeze(0))
++        layer = nn.TransformerEncoderLayer(d_model, n_heads, 2 * d_model, dropout=0.1,
++                                           batch_first=True, norm_first=True)
++        self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
++        self.norm = nn.LayerNorm(d_model)
++        self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes))
++
++    def forward(self, x):
++        tok = self.stem(x).transpose(1, 2)
++        tok = tok + self.pos[:, :tok.shape[1]]
++        return self.head(self.norm(self.encoder(tok)).mean(1))
++
++
++MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet,
++          "conv_transformer": ConvTransformer}
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -122,10 +154,23 @@ def augment(xb):
+ 
+ 
+ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEED):
++    cfg = {**cfg, **cfg.get("model_overrides", {}).get(name, {})}    # per-model settings, if any
+     set_seed(seed)
+     model = MODELS[name](Xtr.shape[1], n_classes, dropout=cfg["dropout"]).to(DEVICE)
+-    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg["max_epochs"])
++    if cfg.get("no_decay_norm_bias", False):
++        groups = [{"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": cfg["weight_decay"]},
++                  {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0}]
++        opt = torch.optim.AdamW(groups, lr=cfg["lr"])
++    else:
++        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
++    warm, total = cfg.get("warmup_epochs", 0), cfg["max_epochs"]
++    if warm:
++        # linear warm-up, then cosine decay to zero at max_epochs
++        sched = torch.optim.lr_scheduler.LambdaLR(
++            opt, lambda e: (e + 1) / warm if e < warm
++            else 0.5 * (1 + np.cos(np.pi * (e - warm) / max(1, total - warm))))
++    else:
++        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total)
+     w = torch.tensor(E.class_weights(ytr.cpu().numpy(), n_classes), dtype=torch.float32, device=DEVICE)
+     yva_np = yva.cpu().numpy()
+     best_score, best_f1, best_state, best_epoch, bad = -np.inf, -1.0, None, 0, 0
+@@ -164,11 +209,17 @@ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEE
+ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
+     X_all, y_lab, subj, t_start = data
+     X = X_all[:, P.channel_indices(modality)]          # fancy indexing -> a copy, safe to modify
+-    subj_norm = P.split_modality(modality)[1]
+-    if subj_norm:
+-        # per-subject channel z-score (each subject's own windows, no labels); replaces the
+-        # window / training-set normalisation below, which would otherwise undo it
++    variant = P.split_modality(modality)[1]
++    # The three variants below normalise with each subject's own windows (no labels) and replace
++    # the window / training-set normalisation further down, which would otherwise undo them.
++    if variant == "subjnorm":
+         X = P.per_subject_zscore(X, subj, inplace=True)
++    elif variant == "robustnorm":
++        X = P.per_subject_robust_scale(X, subj)
++    elif variant == "hybrid":
++        X = P.hybrid_normalise(X, subj)
++    subj_norm = variant in C.CALIBRATION_VARIANTS
++    window_norm = cfg.get("window_norm", False) and variant != "trainnorm"
+     y = P.task_labels(y_lab, task)
+     n_classes = len(C.CLASS_NAMES[task])
+     records, infos = [], []
+@@ -177,7 +228,7 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG):
+         tr, va, te = np.isin(subj, train), np.isin(subj, val), subj == test
+         if subj_norm:
+             to_t = lambda a: torch.tensor(a, dtype=torch.float32, device=DEVICE)
+-        elif cfg.get("window_norm", False):
++        elif window_norm:
+             # per-window z-score: removes subject-specific offsets, uses no cross-subject statistics
+             to_t = lambda a: torch.tensor((a - a.mean(2, keepdims=True)) / (a.std(2, keepdims=True) + 1e-6),
+                                           dtype=torch.float32, device=DEVICE)
+@@ -225,22 +276,26 @@ def load_data(log_eda=True):
+ 
+ 
+ def run(models=tuple(MODELS), tasks=C.TASKS, modalities=("wrist", "chest", "combined"),
+-        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS):
+-    """subject_norm_models: deep models that are also run with per-subject channel z-scoring."""
++        ablation_models=("cnn_bilstm",), cfg=C.DL_CONFIG, subject_norm_models=C.SUBJECT_NORM_DEEP_MODELS,
++        norms=None):
++    """norms: which normalisations to run for every model, e.g. ("hybrid",) or ("default", "trainnorm").
++    None keeps the standard behaviour: "default" for every model plus "subjnorm" for the models in
++    subject_norm_models. Ablations belong to the default normalisation and run only when it is included."""
+     C.ensure_dirs()
+     print(f"[deep] device: {DEVICE}")
+     data = load_data()
+     for task in tasks:
+         for name in models:
+-            for modality in modalities:
+-                print(f"[deep] {name} / {task} / {modality}")
+-                run_experiment(name, task, modality, data, cfg)
+-        for name in subject_norm_models:
+-            for modality in modalities:
+-                mod = modality + C.SUBJECT_NORM_SUFFIX
+-                print(f"[deep] {name} / {task} / {mod}")
+-                run_experiment(name, task, mod, data, cfg)
+-        for name in ablation_models:
+-            for sig in C.WRIST_SIGNAL_GROUPS:
+-                print(f"[deep] {name} / {task} / wrist-no{sig}")
+-                run_experiment(name, task, f"wrist-no{sig}", data, cfg)
++            if norms is None:
++                suffixes = [""] + ([C.SUBJECT_NORM_SUFFIX] if name in subject_norm_models else [])
++            else:
++                suffixes = ["" if n == "default" else f"-{n}" for n in norms]
++            for suffix in suffixes:
++                for modality in modalities:
++                    print(f"[deep] {name} / {task} / {modality}{suffix}")
++                    run_experiment(name, task, modality + suffix, data, cfg)
++        if norms is None or "default" in norms:
++            for name in ablation_models:
++                for sig in C.WRIST_SIGNAL_GROUPS:
++                    print(f"[deep] {name} / {task} / wrist-no{sig}")
++                    run_experiment(name, task, f"wrist-no{sig}", data, cfg)
+diff --git a/src/preprocessing.py b/src/preprocessing.py
+index 443f7bb..00ad045 100644
+--- a/src/preprocessing.py
++++ b/src/preprocessing.py
+@@ -232,10 +232,12 @@ def load_features(subjects=C.SUBJECTS):
+ 
+ 
+ def split_modality(modality):
+-    """'wrist-subjnorm' -> ('wrist', True); 'wrist' -> ('wrist', False)."""
+-    if modality.endswith(C.SUBJECT_NORM_SUFFIX):
+-        return modality[: -len(C.SUBJECT_NORM_SUFFIX)], True
+-    return modality, False
++    """'wrist-subjnorm' -> ('wrist', 'subjnorm'); 'wrist' -> ('wrist', '').
++    The second element is the normalisation variant (see config.NORM_VARIANTS), '' for the default."""
++    for v in C.NORM_VARIANTS:
++        if modality.endswith("-" + v):
++            return modality[: -len(v) - 1], v
++    return modality, ""
+ 
+ 
+ def per_subject_zscore(X, subjects, inplace=False):
+@@ -257,9 +259,39 @@ def per_subject_zscore(X, subjects, inplace=False):
+     return X
+ 
+ 
++def per_subject_robust_scale(X, subjects, clip=5.0):
++    """Raw channels (windows x channels x time): subtract each subject's median, divide by its
++    inter-quartile range and clip to +-clip. Like per_subject_zscore (no labels used) but a few
++    large motion artefacts cannot inflate a subject's scale."""
++    X = X.copy()
++    subjects = np.asarray(subjects)
++    for s in np.unique(subjects):
++        m = subjects == s
++        xs = X[m]
++        med = np.median(xs, axis=(0, 2), keepdims=True)
++        q1, q3 = np.percentile(xs, [25, 75], axis=(0, 2), keepdims=True)
++        iqr = np.where((q3 - q1) > 1e-8, q3 - q1, 1.0)
++        X[m] = np.clip((xs - med) / iqr, -clip, clip)
++    return X
++
++
++def hybrid_normalise(X, subjects):
++    """Raw channels (windows x C x time) -> (windows x 3C x time):
++      * C channels of per-window z-scored signal (the shape, as in the default deep normalisation),
++      * 2C constant channels with the window's mean and log-SD of every channel, z-scored within
++        the subject (the level relative to that person's own average, which per-window z-scoring
++        throws away). No labels are used."""
++    mu, sd = X.mean(2, keepdims=True), X.std(2, keepdims=True)
++    shape = ((X - mu) / (sd + 1e-6)).astype(np.float32)
++    level = np.concatenate([mu[:, :, 0], np.log(sd[:, :, 0] + 1e-6)], axis=1)
++    level = per_subject_zscore(level, subjects).astype(np.float32)
++    level = np.broadcast_to(level[:, :, None], (len(X), level.shape[1], X.shape[2]))
++    return np.concatenate([shape, level], axis=1)
++
++
+ def feature_columns(df, modality):
+     """Feature columns for a modality: wrist, chest, combined or wrist-no<SIGNAL> ablations
+-    (an optional '-subjnorm' suffix selects the same columns)."""
++    (an optional normalisation suffix such as '-subjnorm' selects the same columns)."""
+     modality, _ = split_modality(modality)
+     cols = [c for c in df.columns if c[:2] in ("w_", "c_")]
+     if modality == "wrist":
+diff --git a/src/report.py b/src/report.py
+index 8ce736b..1c09e43 100644
+--- a/src/report.py
++++ b/src/report.py
+@@ -1,4 +1,6 @@
+ """Final evaluation: aggregates LOSO predictions of all models into tables, figures and tests."""
++import json
++
+ import matplotlib
+ 
+ matplotlib.use("Agg")
+@@ -13,9 +15,10 @@ from . import evaluation as E
+ from . import preprocessing as P
+ 
+ NAMES = {"rf": "Random Forest", "xgb": "XGBoost", "svm": "SVM",
+-         "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer"}
++         "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer",
++         "conv_transformer": "Conv-Transformer"}
+ FAMILY = {"rf": "classical", "xgb": "classical", "svm": "classical",
+-          "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep"}
++          "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep", "conv_transformer": "deep"}
+ MAIN_MODALITIES = ["wrist", "chest", "combined", "late-fusion"]
+ METRICS = ["macro_f1", "balanced_acc", "accuracy", "auroc", "auprc", "ece", "brier"]
+ 
+@@ -39,10 +42,11 @@ def load_predictions():
+         model, task, modality = f.stem.split("__")
+         if model in NAMES:
+             exps[(model, task, modality)] = pd.read_csv(f)
+-    # late fusion = average of wrist-only and chest-only probabilities (also for -subjnorm runs)
++    # late fusion = average of wrist-only and chest-only probabilities (also within each
++    # normalisation variant, e.g. wrist-subjnorm + chest-subjnorm -> late-fusion-subjnorm)
+     for (model, task, modality) in list(exps):
+-        base, sn = P.split_modality(modality)
+-        suffix = C.SUBJECT_NORM_SUFFIX if sn else ""
++        base, variant = P.split_modality(modality)
++        suffix = f"-{variant}" if variant else ""
+         if base == "wrist" and (model, task, "chest" + suffix) in exps:
+             m = exps[(model, task, modality)].merge(exps[(model, task, "chest" + suffix)],
+                                                     on=["subject", "t_start", "y_true"], suffixes=("_w", "_c"))
+@@ -121,19 +125,20 @@ def statistical_tests(ps):
+             t["p_holm"] = E.holm_correction(t.p.values)
+             t["significant"] = t.p_holm < 0.05
+             out.append(t.assign(task=task, family_of_tests="modalities@each-model"))
+-        # per-subject normalisation vs the same model / modality without it
++        # each normalisation variant vs the same model / modality with the default normalisation
+         d = ps[ps.task == task]
+-        frames = []
+-        for (model, mod), _ in d.groupby(["model", "modality"]):
+-            base, sn = P.split_modality(mod)
+-            pair = d[(d.model == model) & d.modality.isin([base, mod])]
+-            if sn and pair.modality.nunique() == 2:
+-                frames.append(E.paired_wilcoxon(pair, group_col="modality").assign(model=model))
+-        if frames:
+-            t = pd.concat(frames, ignore_index=True)
+-            t["p_holm"] = E.holm_correction(t.p.values)
+-            t["significant"] = t.p_holm < 0.05
+-            out.append(t.assign(task=task, family_of_tests="subjnorm-vs-default@each-model"))
++        for v in C.NORM_VARIANTS:
++            frames = []
++            for (model, mod), _ in d.groupby(["model", "modality"]):
++                base, variant = P.split_modality(mod)
++                pair = d[(d.model == model) & d.modality.isin([base, mod])]
++                if variant == v and pair.modality.nunique() == 2:
++                    frames.append(E.paired_wilcoxon(pair, group_col="modality").assign(model=model))
++            if frames:
++                t = pd.concat(frames, ignore_index=True)
++                t["p_holm"] = E.holm_correction(t.p.values)
++                t["significant"] = t.p_holm < 0.05
++                out.append(t.assign(task=task, family_of_tests=f"{v}-vs-default@each-model"))
+     if out:
+         res = pd.concat(out, ignore_index=True)
+         res.to_csv(C.TABLE_DIR / "wilcoxon_holm_tests.csv", index=False)
+@@ -271,41 +276,74 @@ def plot_ablation(ps):
+     return ab
+ 
+ 
+-def plot_subject_norm(ps):
+-    """Δ macro-F1 of per-subject normalisation vs the default normalisation, per model and sensor."""
++def plot_normalisation(ps):
++    """Δ macro-F1 of every normalisation variant vs the default normalisation of the same model
++    and sensor (default = training-set scaling for classical models, per-window for deep models)."""
+     rows = []
+     for task in C.TASKS:
+         d = ps[ps.task == task]
+         for (model, mod), g in d.groupby(["model", "modality"]):
+-            base, sn = P.split_modality(mod)
+-            if not sn:
++            base, variant = P.split_modality(mod)
++            if not variant:
+                 continue
+             ref = d[(d.model == model) & (d.modality == base)].set_index("subject").macro_f1
+             new = g.set_index("subject").macro_f1
+             delta = (new - ref).dropna()
+             if len(delta):
+-                rows.append({"task": task, "model": model, "modality": base,
+-                             "macro_f1_default": ref.mean(), "macro_f1_subjnorm": new.mean(),
++                rows.append({"task": task, "model": model, "modality": base, "variant": variant,
++                             "uses_test_subject_signals": variant in C.CALIBRATION_VARIANTS,
++                             "macro_f1_default": ref.mean(), "macro_f1_variant": new.mean(),
+                              "delta_mean": delta.mean(), "delta_se": delta.std() / np.sqrt(len(delta)),
+                              "n_subjects_improved": int((delta > 0).sum()), "n_subjects": len(delta)})
+     if not rows:
+         return None
+-    sn = pd.DataFrame(rows)
+-    sn.to_csv(C.TABLE_DIR / "subject_norm_comparison.csv", index=False)
+-    tasks = sn.task.unique()
++    nc = pd.DataFrame(rows)
++    nc.to_csv(C.TABLE_DIR / "normalisation_comparison.csv", index=False)
++    tasks = list(nc.task.unique())
++    variants = [v for v in C.NORM_VARIANTS if v in nc.variant.unique()]
+     palette = dict(zip(NAMES.values(), sns.color_palette("Set2", len(NAMES))))   # same colour per model
+-    fig, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 4), squeeze=False)
+-    for ax, task in zip(axes[0], tasks):
+-        s = sn[sn.task == task].assign(Model=lambda x: x.model.map(NAMES))
+-        order = [m for m in MAIN_MODALITIES if m in s.modality.unique()]
+-        hue_order = [n for n in NAMES.values() if n in s.Model.unique()]
+-        sns.barplot(data=s, x="modality", y="delta_mean", hue="Model", order=order, hue_order=hue_order,
+-                    ax=ax, palette=palette)
+-        ax.axhline(0, color="k", lw=0.8)
+-        ax.set_xlabel("Sensor"); ax.set_ylabel("Δ macro-F1 (per-subject norm − default)")
+-        ax.set_title(f"Per-subject normalisation — {task}")
+-    _save(fig, "results_subject_norm.png")
+-    return sn
++    fig, axes = plt.subplots(len(variants), len(tasks), figsize=(6 * len(tasks), 3.6 * len(variants)),
++                             squeeze=False)
++    for i, v in enumerate(variants):
++        for j, task in enumerate(tasks):
++            ax = axes[i, j]
++            s = nc[(nc.task == task) & (nc.variant == v)].assign(Model=lambda x: x.model.map(NAMES))
++            if s.empty:
++                ax.set_axis_off()
++                continue
++            order = [m for m in MAIN_MODALITIES if m in s.modality.unique()]
++            hue_order = [n for n in NAMES.values() if n in s.Model.unique()]
++            sns.barplot(data=s, x="modality", y="delta_mean", hue="Model", order=order,
++                        hue_order=hue_order, ax=ax, palette=palette)
++            ax.axhline(0, color="k", lw=0.8)
++            ax.set_xlabel("Sensor"); ax.set_ylabel(f"Δ macro-F1 ({v} − default)")
++            ax.set_title(f"{v} — {task}")
++            ax.legend(fontsize=7, title=None)
++    _save(fig, "results_normalisation.png")
++    return nc
++
++
++def validation_summary():
++    """Validation-subject scores of every run, read from the *__folds.json files. Use these (not the
++    test scores) to choose between variants of a model; for deep models best_epoch shows whether
++    training stopped almost immediately."""
++    rows = []
++    for f in sorted(C.PRED_DIR.glob("*__*__*__folds.json")):
++        model, task, modality, _ = f.stem.split("__")
++        if model not in NAMES:
++            continue
++        d = pd.DataFrame(json.loads(f.read_text()))
++        row = {"task": task, "model": model, "modality": modality, "n_folds": len(d),
++               "val_macro_f1_mean": d.val_macro_f1.mean(), "val_macro_f1_sd": d.val_macro_f1.std()}
++        if "best_epoch" in d:
++            row.update(best_epoch_mean=d.best_epoch.mean(), best_epoch_min=int(d.best_epoch.min()),
++                       best_epoch_max=int(d.best_epoch.max()))
++        rows.append(row)
++    if not rows:
++        return None
++    vs = pd.DataFrame(rows).sort_values(["task", "modality", "model"])
++    vs.to_csv(C.TABLE_DIR / "validation_summary.csv", index=False)
++    return vs
+ 
+ 
+ def plot_shap(top=20):
+@@ -389,7 +427,8 @@ def run():
+     selective_prediction(exps)
+     plot_per_subject(ps)
+     plot_ablation(ps)
+-    sn = plot_subject_norm(ps)
++    nc = plot_normalisation(ps)
++    validation_summary()
+     plot_shap()
+     error_analysis(exps, ps)
+ 
+@@ -400,9 +439,9 @@ def run():
+     if len(tests):
+         sig = tests[tests.significant]
+         print(f"[report] {len(sig)}/{len(tests)} pairwise Wilcoxon tests significant after Holm correction")
+-    if sn is not None:
+-        print("[report] per-subject normalisation, Δ macro-F1 vs default:")
+-        print(sn[["task", "modality", "model", "macro_f1_default", "macro_f1_subjnorm", "delta_mean",
+-                  "n_subjects_improved"]].round(3).to_string(index=False))
++    if nc is not None:
++        print("[report] normalisation variants, Δ macro-F1 vs the default normalisation:")
++        print(nc[["task", "variant", "modality", "model", "macro_f1_default", "macro_f1_variant", "delta_mean",
++                  "n_subjects_improved"]].sort_values(["task", "variant", "modality"]).round(3).to_string(index=False))
+     print(f"[report] tables -> {C.TABLE_DIR}\n[report] figures -> {C.FIG_DIR}\n"
+           f"[report] summary -> {C.RESULTS_DIR / 'results_summary.md'}")

@@ -1,0 +1,197 @@
+[
+ {
+  "test": 2,
+  "val": [
+   8,
+   11
+  ],
+  "best_epoch": 33,
+  "val_macro_f1": 0.9812671875797249,
+  "test_macro_f1": 0.8976232084061471,
+  "temperature": 2.008839051520802,
+  "pretrain_val_mse_start": 1.333030925420032,
+  "pretrain_val_mse": 0.7048576346829406
+ },
+ {
+  "test": 3,
+  "val": [
+   11,
+   13
+  ],
+  "best_epoch": 2,
+  "val_macro_f1": 0.7990763797994308,
+  "test_macro_f1": 0.8711443371791854,
+  "temperature": 1.4619255120393615,
+  "pretrain_val_mse_start": 1.3280452809965335,
+  "pretrain_val_mse": 0.6956880549613934
+ },
+ {
+  "test": 4,
+  "val": [
+   3,
+   9
+  ],
+  "best_epoch": 1,
+  "val_macro_f1": 0.808672777616877,
+  "test_macro_f1": 0.7477399380804953,
+  "temperature": 0.7500529019577804,
+  "pretrain_val_mse_start": 1.3898739737657766,
+  "pretrain_val_mse": 0.7012207843177948
+ },
+ {
+  "test": 5,
+  "val": [
+   7,
+   8
+  ],
+  "best_epoch": 4,
+  "val_macro_f1": 0.9136811984690174,
+  "test_macro_f1": 0.8980304163550237,
+  "temperature": 1.764611679134787,
+  "pretrain_val_mse_start": 1.363125773520194,
+  "pretrain_val_mse": 0.7100882297805607
+ },
+ {
+  "test": 6,
+  "val": [
+   8,
+   15
+  ],
+  "best_epoch": 18,
+  "val_macro_f1": 0.920057997833944,
+  "test_macro_f1": 0.98244176013805,
+  "temperature": 2.6824177211120777,
+  "pretrain_val_mse_start": 1.311477797787364,
+  "pretrain_val_mse": 0.7065546547494284
+ },
+ {
+  "test": 7,
+  "val": [
+   2,
+   5
+  ],
+  "best_epoch": 5,
+  "val_macro_f1": 0.9606189053519161,
+  "test_macro_f1": 0.9695085316029801,
+  "temperature": 1.5533566821268578,
+  "pretrain_val_mse_start": 1.3687743706458502,
+  "pretrain_val_mse": 0.7044716948114139
+ },
+ {
+  "test": 8,
+  "val": [
+   14,
+   16
+  ],
+  "best_epoch": 4,
+  "val_macro_f1": 0.8113169070616568,
+  "test_macro_f1": 0.8866610971874129,
+  "temperature": 2.6578867588258657,
+  "pretrain_val_mse_start": 1.3398248188097788,
+  "pretrain_val_mse": 0.7212532113298283
+ },
+ {
+  "test": 9,
+  "val": [
+   5,
+   11
+  ],
+  "best_epoch": 6,
+  "val_macro_f1": 0.938650957085386,
+  "test_macro_f1": 0.7249322493224932,
+  "temperature": 1.7962094586884723,
+  "pretrain_val_mse_start": 1.3772939230144097,
+  "pretrain_val_mse": 0.7133098953243585
+ },
+ {
+  "test": 10,
+  "val": [
+   3,
+   11
+  ],
+  "best_epoch": 4,
+  "val_macro_f1": 0.9258073262059515,
+  "test_macro_f1": 0.676497113997114,
+  "temperature": 1.5579741970951484,
+  "pretrain_val_mse_start": 1.3298710549319233,
+  "pretrain_val_mse": 0.7270978334509296
+ },
+ {
+  "test": 11,
+  "val": [
+   5,
+   9
+  ],
+  "best_epoch": 2,
+  "val_macro_f1": 0.8076781263365927,
+  "test_macro_f1": 0.982773519163763,
+  "temperature": 1.4684357135956612,
+  "pretrain_val_mse_start": 1.343212007452374,
+  "pretrain_val_mse": 0.6986971179400485
+ },
+ {
+  "test": 13,
+  "val": [
+   6,
+   16
+  ],
+  "best_epoch": 26,
+  "val_macro_f1": 0.9883672917289593,
+  "test_macro_f1": 0.9069861538778057,
+  "temperature": 1.8309660870341082,
+  "pretrain_val_mse_start": 1.3226200985645868,
+  "pretrain_val_mse": 0.7099997876177803
+ },
+ {
+  "test": 14,
+  "val": [
+   10,
+   15
+  ],
+  "best_epoch": 14,
+  "val_macro_f1": 0.9474865083074832,
+  "test_macro_f1": 0.9197747747747748,
+  "temperature": 2.2215538845742078,
+  "pretrain_val_mse_start": 1.363984160937235,
+  "pretrain_val_mse": 0.6893534217052117
+ },
+ {
+  "test": 15,
+  "val": [
+   11,
+   16
+  ],
+  "best_epoch": 34,
+  "val_macro_f1": 0.9885547201336675,
+  "test_macro_f1": 0.9020398481973435,
+  "temperature": 1.7044927449618976,
+  "pretrain_val_mse_start": 1.3294607310979616,
+  "pretrain_val_mse": 0.6903613277885455
+ },
+ {
+  "test": 16,
+  "val": [
+   10,
+   14
+  ],
+  "best_epoch": 0,
+  "val_macro_f1": 0.4681434117378397,
+  "test_macro_f1": 0.7666034155597723,
+  "temperature": 2.700689623006287,
+  "pretrain_val_mse_start": 1.3333820054511063,
+  "pretrain_val_mse": 0.7134844201381038
+ },
+ {
+  "test": 17,
+  "val": [
+   4,
+   13
+  ],
+  "best_epoch": 7,
+  "val_macro_f1": 0.9503762324857291,
+  "test_macro_f1": 0.9076754385964912,
+  "temperature": 1.8526201931450377,
+  "pretrain_val_mse_start": 1.344219073837186,
+  "pretrain_val_mse": 0.6934655005549207
+ }
+]

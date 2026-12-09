@@ -10,7 +10,11 @@ Normalisation of the raw channels (see config.NORM_VARIANTS):
   * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels.
 
 Seed ensembles: run_experiment(..., n_seeds=N) trains N copies per fold (different seeds), averages
-their probabilities and saves the run as '<model>-ens<N>'. n_seeds=1 is the plain single model."""
+their probabilities and saves the run as '<model>-ens<N>'. n_seeds=1 is the plain single model.
+
+Self-supervised pre-training: 'conv_transformer_ssl' is the Conv-Transformer whose stem and encoder
+are first trained to reconstruct masked parts of the training subjects' windows (no labels), see
+pretrain()."""
 import copy
 import json
 import time
@@ -131,6 +135,8 @@ class ConvTransformer(nn.Module):
     pooling. Compared with TransformerEncoderNet it has fewer things to learn from 15 subjects:
     no learned positions, no CLS token, half as many tokens, 2 layers instead of 3."""
 
+    patch = 32          # input samples per token (the stem pools 4 * 4 * 2)
+
     def __init__(self, c_in, n_classes, dropout=0.3, d_model=64, n_heads=4, n_layers=2, max_len=512):
         super().__init__()
         self.stem = nn.Sequential(conv_block(c_in, 32, 7, 4), conv_block(32, d_model, 7, 4),
@@ -146,14 +152,20 @@ class ConvTransformer(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes))
 
-    def forward(self, x):
+    def tokens(self, x):
+        """Encoded tokens (batch, 60, d_model) - everything except pooling and the classifier."""
         tok = self.stem(x).transpose(1, 2)
         tok = tok + self.pos[:, :tok.shape[1]]
-        return self.head(self.norm(self.encoder(tok)).mean(1))
+        return self.norm(self.encoder(tok))
+
+    def forward(self, x):
+        return self.head(self.tokens(x).mean(1))
 
 
+# "conv_transformer_ssl" is the same network; its config adds self-supervised pre-training.
 MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet,
-          "conv_transformer": ConvTransformer, "bilstm": BiLSTM}
+          "conv_transformer": ConvTransformer, "bilstm": BiLSTM,
+          "conv_transformer_ssl": ConvTransformer}
 
 
 # --------------------------------------------------------------------------- #
@@ -177,10 +189,68 @@ def augment(xb):
     return xb * scale + 0.05 * torch.randn_like(xb)
 
 
+def _time_mask(n, n_tok, ratio, span, patch):
+    """Random time masks (n, 1, n_tok * patch): blocks of `span` tokens are hidden with probability
+    `ratio`, in all channels at once, so a hidden stretch must be inferred from its surroundings."""
+    blocks = torch.rand(n, int(np.ceil(n_tok / span)), device=DEVICE) < ratio
+    return blocks.repeat_interleave(span, 1)[:, :n_tok].repeat_interleave(patch, 1).unsqueeze(1).float()
+
+
+def pretrain(model, Xtr, Xva, pcfg, cfg):
+    """Self-supervised masked reconstruction. Random blocks of each window are set to zero and the
+    stem + encoder, with a temporary linear decoder, learn to reconstruct the hidden samples (MSE on
+    the hidden part only). Uses the windows of the fold's training subjects without their labels; the
+    validation subjects only choose the best epoch. The classifier head is not touched. Returns the
+    validation reconstruction error before / after (a constant-zero guess scores about 1 on
+    z-scored windows)."""
+    c_in, patch = Xtr.shape[1], model.patch
+    n_tok = Xtr.shape[2] // patch
+    decoder = nn.Linear(model.norm.normalized_shape[0], c_in * patch).to(DEVICE)
+    body = [p for n, p in model.named_parameters() if not n.startswith("head.")]
+    opt = torch.optim.AdamW(body + list(decoder.parameters()), lr=pcfg["lr"], weight_decay=cfg["weight_decay"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=pcfg["epochs"])
+
+    def mse(x, m):
+        rec = decoder(model.tokens(x * (1 - m)))                              # (batch, tokens, c_in * patch)
+        rec = rec.view(len(x), n_tok, c_in, patch).permute(0, 2, 1, 3).reshape(x.shape)
+        return (((rec - x) ** 2) * m).sum() / (m.sum() * c_in).clamp(min=1.0)
+
+    @torch.no_grad()
+    def val_mse():
+        model.eval()
+        tot = sum(mse(Xva[i:i + 512], m_va[i:i + 512]).item() * len(Xva[i:i + 512])
+                  for i in range(0, len(Xva), 512))
+        return tot / len(Xva)
+
+    m_va = _time_mask(len(Xva), n_tok, pcfg["mask_ratio"], pcfg["span"], patch)   # fixed validation masks
+    first = best = val_mse()
+    best_state = copy.deepcopy(model.state_dict())
+    for _ in range(pcfg["epochs"]):
+        model.train()
+        perm = torch.randperm(len(Xtr), device=DEVICE)
+        for i in range(0, len(perm), cfg["batch_size"]):
+            idx = perm[i:i + cfg["batch_size"]]
+            if len(idx) < 2:
+                continue
+            loss = mse(Xtr[idx], _time_mask(len(idx), n_tok, pcfg["mask_ratio"], pcfg["span"], patch))
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(body, 1.0)
+            opt.step()
+        sched.step()
+        v = val_mse()
+        if v < best:
+            best, best_state = v, copy.deepcopy(model.state_dict())
+    model.load_state_dict(best_state)
+    return {"pretrain_val_mse_start": float(first), "pretrain_val_mse": float(best)}
+
+
 def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEED):
     cfg = {**cfg, **cfg.get("model_overrides", {}).get(name, {})}    # per-model settings, if any
     set_seed(seed)
     model = MODELS[name](Xtr.shape[1], n_classes, dropout=cfg["dropout"]).to(DEVICE)
+    if cfg.get("pretrain"):
+        model.pretrain_info = pretrain(model, Xtr, Xva, cfg["pretrain"], cfg)
     if cfg.get("no_decay_norm_bias", False):
         groups = [{"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": cfg["weight_decay"]},
                   {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0}]
@@ -268,11 +338,11 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
         if n_seeds == 1:
             model, val_f1, epoch = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg, seed=C.SEED + test)
             logits_va, logits = predict_logits(model, Xva), predict_logits(model, Xte)
-            extra = {}
+            extra = dict(getattr(model, "pretrain_info", {}))
             del model
         else:
             # seed ensemble: member 0 uses the single-model seed; average the members' probabilities
-            p_va, p_te, epochs, f1_members = [], [], [], []
+            p_va, p_te, epochs, f1_members, pre_mse = [], [], [], [], []
             for k in range(n_seeds):
                 model, _, ep = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg,
                                            seed=C.SEED + test + 1000 * k)
@@ -280,12 +350,16 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
                 p_va.append(E.apply_temperature(lv, 1.0)); p_te.append(E.apply_temperature(lt, 1.0))
                 epochs.append(int(ep))
                 f1_members.append(float(f1_score(y[te], lt.argmax(1), average="macro")))
+                if hasattr(model, "pretrain_info"):
+                    pre_mse.append(model.pretrain_info["pretrain_val_mse"])
                 del model
             logits_va = E.proba_to_logits(np.mean(p_va, axis=0))
             logits = E.proba_to_logits(np.mean(p_te, axis=0))
             val_f1 = f1_score(y[va], logits_va.argmax(1), average="macro")
             epoch = float(np.mean(epochs))
             extra = {"best_epoch_per_seed": epochs, "test_macro_f1_per_seed": f1_members}
+            if pre_mse:
+                extra["pretrain_val_mse"] = float(np.mean(pre_mse))
         temp = E.fit_temperature(logits_va, y[va])
         records.append({"subject": subj[te], "t_start": t_start[te], "y_true": y[te],
                         "proba_raw": E.apply_temperature(logits, 1.0),
@@ -294,7 +368,8 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
         infos.append({"test": int(test), "val": [int(v) for v in val], "best_epoch": epoch,
                       "val_macro_f1": float(val_f1), "test_macro_f1": float(f1_te), "temperature": temp,
                       **extra})
-        print(f"    S{test:<2d} best_epoch={epoch:4.3g} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}")
+        pre = f" pretrain-MSE={extra['pretrain_val_mse']:.3f}" if "pretrain_val_mse" in extra else ""
+        print(f"    S{test:<2d} best_epoch={epoch:4.3g} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}{pre}")
         del Xtr, Xva, Xte
         torch.cuda.empty_cache()
     preds = E.save_predictions(records, save_name, task, modality)

@@ -1,0 +1,298 @@
+diff --git a/README.md b/README.md
+index 22d751a..f053d9f 100644
+--- a/README.md
++++ b/README.md
+@@ -25,7 +25,7 @@ python main.py all            # preprocess -> eda -> classical -> deep -> evalua
+ python main.py preprocess     # ~1 min, caches windows/features in data/processed/
+ python main.py eda
+ python main.py classical      # RF / XGBoost / SVM, ~20 min on 12 cores (incl. per-subject normalisation runs)
+-python main.py deep           # BiLSTM / 1D-CNN+BiLSTM / TCN / Transformer / Conv-Transformer, GPU recommended
++python main.py deep           # BiLSTM / 1D-CNN+BiLSTM / TCN / Transformer / Conv-Transformer (± SSL), GPU recommended
+ python main.py evaluate       # tables + figures in results/
+ ```
+ 
+@@ -44,6 +44,7 @@ python main.py deep --models conv_transformer                       # only the n
+ python main.py deep --models cnn_bilstm --norms hybrid trainnorm    # only these normalisation variants
+ python main.py deep --models tcn transformer --norms subjnorm       # -subjnorm for the other deep models
+ python main.py deep --models bilstm                                 # only the BiLSTM (all modalities)
++python main.py deep --models conv_transformer_ssl --no-ablation     # Conv-Transformer with SSL pre-training
+ python main.py deep --models conv_transformer --only-ablation       # only the wrist-no<SIGNAL> ablations
+ python main.py deep --models conv_transformer cnn_bilstm tcn --modalities wrist \
+                --norms default --no-ablation --seeds 3              # 3-seed ensembles ("<model>-ens3")
+@@ -69,7 +70,7 @@ python main.py evaluate                                             # rebuild al
+ | Features | 49 wrist + 56 chest features per window: ACC statistics, HR/HRV (from BVP peaks or ECG R-peaks), SCL/SCR, temperature, EMG, respiration | `src/features.py` |
+ | EDA | Class balance, session traces, subject variability, effect sizes, PCA, wrist-vs-chest HR agreement, STAI/SAM manipulation check | `src/eda.py` |
+ | Classical | RF, XGBoost, SVM (class-weighted) with median imputation + scaling fitted on training subjects; every model × modality is also run with per-subject feature normalisation (see below) | `src/classical.py` |
+-| Deep | BiLSTM (no convolution), 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM and Conv-Transformer are also run with per-subject channel normalisation and the wrist-signal ablation; further normalisation variants and seed ensembles on request (see below) | `src/deep.py` |
++| Deep | BiLSTM (no convolution), 1D-CNN+BiLSTM (attention pooling), dilated TCN, Transformer encoder and Conv-Transformer (also with self-supervised pre-training) on raw 32 Hz channels; per-window z-scoring, class-weighted loss, augmentation, early stopping; the 1D-CNN+BiLSTM and Conv-Transformer are also run with per-subject channel normalisation and the wrist-signal ablation; further normalisation variants and seed ensembles on request (see below) | `src/deep.py` |
+ | Evaluation | Macro-F1 (primary), balanced accuracy, AUROC, AUPRC, ECE, Brier, reliability diagrams, temperature scaling, selective prediction, paired Wilcoxon + Holm, wrist/chest/early/late fusion, leave-one-signal-out ablation, normalisation-variant comparison, validation summary, XGBoost SHAP, error analysis | `src/evaluation.py`, `src/report.py` |
+ 
+ **Validation protocol.** Strict 15-fold leave-one-subject-out CV. In each fold, 2 of the 14 training subjects
+@@ -134,6 +135,26 @@ followed by a 2-layer BiLSTM and the same attention pooling. It uses the same tr
+ 1D-CNN+BiLSTM, so the difference between the two shows what the learned conv stem contributes. It gets
+ no `-subjnorm` variant and no wrist-signal ablation by default.
+ 
++## Self-supervised pre-training (`conv_transformer_ssl`)
++
++`conv_transformer_ssl` is the Conv-Transformer with one extra step before the usual supervised training.
++In every LOSO fold the stem and encoder are first trained for 30 epochs to reconstruct hidden parts of the
++windows: random 4-second blocks covering about 40 % of each window are set to zero in all channels, and a
++temporary linear decoder predicts the hidden samples (mean squared error on the hidden part only). The
++classifier head and all supervised settings are the same as for `conv_transformer`, so the difference
++between the two models is the effect of the pre-training.
++
++- Pre-training uses only the windows of the fold's 12 training subjects, without their labels. The 2
++  validation subjects choose the best pre-training epoch; the test subject is never used.
++- It sees the same windows as the supervised training (the unlabelled parts of the recordings are not
++  included), so it adds a training objective, not new data.
++- Each fold prints `pretrain-MSE`, the validation reconstruction error after pre-training (also stored in
++  `*__folds.json` together with the error before, `pretrain_val_mse_start`). A constant-zero guess scores
++  about 1 on z-scored windows, so a value clearly below 1 means the pre-training learned something.
++- The settings are in `DL_CONFIG["model_overrides"]["conv_transformer_ssl"]["pretrain"]`. `--epochs N`
++  also caps the pre-training at N epochs. It gets no `-subjnorm` variant and no wrist-signal ablation by
++  default; `--norms` and `--seeds` work as for the other models.
++
+ ## Seed ensembles
+ 
+ Deep models are trained once per fold by default (seed = `SEED` + test subject). With `--seeds N` (N > 1)
+diff --git a/main.py b/main.py
+index 080f1c5..64c0731 100644
+--- a/main.py
++++ b/main.py
+@@ -7,7 +7,8 @@ Pipeline stages
+   preprocess  filter / decompose / resample signals, cut 60 s windows (5 s step), extract features
+   eda         exploratory data analysis figures and tables
+   classical   Random Forest, XGBoost, SVM on hand-crafted features (strict 15-fold LOSO)
+-  deep        BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer on raw 32 Hz signals (strict 15-fold LOSO)
++  deep        BiLSTM, 1D-CNN+BiLSTM, TCN, Transformer, Conv-Transformer (with / without self-supervised
++              pre-training) on raw 32 Hz signals (strict 15-fold LOSO)
+   evaluate    metrics, calibration, selective prediction, Wilcoxon-Holm tests, ablations, SHAP
+   all         run every stage in order
+ 
+@@ -33,6 +34,8 @@ Examples
+   python main.py deep --models conv_transformer --only-ablation             # only wrist-no<SIGNAL> runs
+   python main.py deep --models conv_transformer --modalities wrist --seeds 3 --no-ablation --norms default
+                                                 # 3-seed ensemble, saved as "conv_transformer-ens3"
++  python main.py deep --models conv_transformer_ssl --modalities wrist --no-ablation
++                                                # Conv-Transformer with self-supervised pre-training
+ """
+ import argparse
+ import copy
+@@ -52,7 +55,8 @@ def parse_args():
+     p.add_argument("--tasks", nargs="+", default=list(C.TASKS), choices=list(C.TASKS))
+     p.add_argument("--modalities", nargs="+", default=ALL_MODALITIES, choices=ALL_MODALITIES)
+     p.add_argument("--models", nargs="+", default=None,
+-                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer bilstm")
++                   help="classical: rf xgb svm | deep: cnn_bilstm tcn transformer conv_transformer "
++                        "bilstm conv_transformer_ssl")
+     p.add_argument("--no-ablation", action="store_true", help="skip leave-one-wrist-signal-out runs")
+     p.add_argument("--only-ablation", action="store_true",
+                    help="run only the leave-one-wrist-signal-out runs of the selected models")
+@@ -106,6 +110,8 @@ def main():
+             cfg["max_epochs"] = args.epochs
+             for override in cfg.get("model_overrides", {}).values():     # --epochs wins for every model
+                 override.pop("max_epochs", None)
++                if "pretrain" in override:                               # ... and caps the pre-training
++                    override["pretrain"]["epochs"] = min(override["pretrain"]["epochs"], args.epochs)
+         sn_models = () if args.no_subject_norm else tuple(m for m in C.SUBJECT_NORM_DEEP_MODELS if m in models)
+         ablation = () if args.no_ablation else tuple(m for m in C.ABLATION_DEEP_MODELS if m in models)
+         deep.run(models=models, tasks=args.tasks, modalities=args.modalities,
+diff --git a/src/config.py b/src/config.py
+index 48bf574..3f05780 100644
+--- a/src/config.py
++++ b/src/config.py
+@@ -86,9 +86,17 @@ DL_CONFIG = {
+     # Per-model overrides of the settings above. Models not listed here train exactly as before.
+     #   warmup_epochs       linear learning-rate warm-up before the cosine decay
+     #   no_decay_norm_bias  no weight decay on normalisation weights and biases
++    #   pretrain            self-supervised masked-reconstruction pre-training before the supervised
++    #                       training (training subjects of the fold only, no labels): number of
++    #                       epochs, learning rate, share of the window that is masked, and the
++    #                       length of a masked block in one-second tokens
+     "model_overrides": {
+         "conv_transformer": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
+                              "no_decay_norm_bias": True},
++        # the same model and supervised settings, started from pre-trained weights
++        "conv_transformer_ssl": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
++                                 "no_decay_norm_bias": True,
++                                 "pretrain": {"epochs": 30, "lr": 1e-3, "mask_ratio": 0.4, "span": 4}},
+     },
+ }
+ 
+diff --git a/src/deep.py b/src/deep.py
+index 638779f..ebd4443 100644
+--- a/src/deep.py
++++ b/src/deep.py
+@@ -10,7 +10,11 @@ Normalisation of the raw channels (see config.NORM_VARIANTS):
+   * '-hybrid':     per-window z-scored shape + per-subject z-scored window level as extra channels.
+ 
+ Seed ensembles: run_experiment(..., n_seeds=N) trains N copies per fold (different seeds), averages
+-their probabilities and saves the run as '<model>-ens<N>'. n_seeds=1 is the plain single model."""
++their probabilities and saves the run as '<model>-ens<N>'. n_seeds=1 is the plain single model.
++
++Self-supervised pre-training: 'conv_transformer_ssl' is the Conv-Transformer whose stem and encoder
++are first trained to reconstruct masked parts of the training subjects' windows (no labels), see
++pretrain()."""
+ import copy
+ import json
+ import time
+@@ -131,6 +135,8 @@ class ConvTransformer(nn.Module):
+     pooling. Compared with TransformerEncoderNet it has fewer things to learn from 15 subjects:
+     no learned positions, no CLS token, half as many tokens, 2 layers instead of 3."""
+ 
++    patch = 32          # input samples per token (the stem pools 4 * 4 * 2)
++
+     def __init__(self, c_in, n_classes, dropout=0.3, d_model=64, n_heads=4, n_layers=2, max_len=512):
+         super().__init__()
+         self.stem = nn.Sequential(conv_block(c_in, 32, 7, 4), conv_block(32, d_model, 7, 4),
+@@ -146,14 +152,20 @@ class ConvTransformer(nn.Module):
+         self.norm = nn.LayerNorm(d_model)
+         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, n_classes))
+ 
+-    def forward(self, x):
++    def tokens(self, x):
++        """Encoded tokens (batch, 60, d_model) - everything except pooling and the classifier."""
+         tok = self.stem(x).transpose(1, 2)
+         tok = tok + self.pos[:, :tok.shape[1]]
+-        return self.head(self.norm(self.encoder(tok)).mean(1))
++        return self.norm(self.encoder(tok))
++
++    def forward(self, x):
++        return self.head(self.tokens(x).mean(1))
+ 
+ 
++# "conv_transformer_ssl" is the same network; its config adds self-supervised pre-training.
+ MODELS = {"cnn_bilstm": CNNBiLSTM, "tcn": TCN, "transformer": TransformerEncoderNet,
+-          "conv_transformer": ConvTransformer, "bilstm": BiLSTM}
++          "conv_transformer": ConvTransformer, "bilstm": BiLSTM,
++          "conv_transformer_ssl": ConvTransformer}
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -177,10 +189,68 @@ def augment(xb):
+     return xb * scale + 0.05 * torch.randn_like(xb)
+ 
+ 
++def _time_mask(n, n_tok, ratio, span, patch):
++    """Random time masks (n, 1, n_tok * patch): blocks of `span` tokens are hidden with probability
++    `ratio`, in all channels at once, so a hidden stretch must be inferred from its surroundings."""
++    blocks = torch.rand(n, int(np.ceil(n_tok / span)), device=DEVICE) < ratio
++    return blocks.repeat_interleave(span, 1)[:, :n_tok].repeat_interleave(patch, 1).unsqueeze(1).float()
++
++
++def pretrain(model, Xtr, Xva, pcfg, cfg):
++    """Self-supervised masked reconstruction. Random blocks of each window are set to zero and the
++    stem + encoder, with a temporary linear decoder, learn to reconstruct the hidden samples (MSE on
++    the hidden part only). Uses the windows of the fold's training subjects without their labels; the
++    validation subjects only choose the best epoch. The classifier head is not touched. Returns the
++    validation reconstruction error before / after (a constant-zero guess scores about 1 on
++    z-scored windows)."""
++    c_in, patch = Xtr.shape[1], model.patch
++    n_tok = Xtr.shape[2] // patch
++    decoder = nn.Linear(model.norm.normalized_shape[0], c_in * patch).to(DEVICE)
++    body = [p for n, p in model.named_parameters() if not n.startswith("head.")]
++    opt = torch.optim.AdamW(body + list(decoder.parameters()), lr=pcfg["lr"], weight_decay=cfg["weight_decay"])
++    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=pcfg["epochs"])
++
++    def mse(x, m):
++        rec = decoder(model.tokens(x * (1 - m)))                              # (batch, tokens, c_in * patch)
++        rec = rec.view(len(x), n_tok, c_in, patch).permute(0, 2, 1, 3).reshape(x.shape)
++        return (((rec - x) ** 2) * m).sum() / (m.sum() * c_in).clamp(min=1.0)
++
++    @torch.no_grad()
++    def val_mse():
++        model.eval()
++        tot = sum(mse(Xva[i:i + 512], m_va[i:i + 512]).item() * len(Xva[i:i + 512])
++                  for i in range(0, len(Xva), 512))
++        return tot / len(Xva)
++
++    m_va = _time_mask(len(Xva), n_tok, pcfg["mask_ratio"], pcfg["span"], patch)   # fixed validation masks
++    first = best = val_mse()
++    best_state = copy.deepcopy(model.state_dict())
++    for _ in range(pcfg["epochs"]):
++        model.train()
++        perm = torch.randperm(len(Xtr), device=DEVICE)
++        for i in range(0, len(perm), cfg["batch_size"]):
++            idx = perm[i:i + cfg["batch_size"]]
++            if len(idx) < 2:
++                continue
++            loss = mse(Xtr[idx], _time_mask(len(idx), n_tok, pcfg["mask_ratio"], pcfg["span"], patch))
++            opt.zero_grad(set_to_none=True)
++            loss.backward()
++            nn.utils.clip_grad_norm_(body, 1.0)
++            opt.step()
++        sched.step()
++        v = val_mse()
++        if v < best:
++            best, best_state = v, copy.deepcopy(model.state_dict())
++    model.load_state_dict(best_state)
++    return {"pretrain_val_mse_start": float(first), "pretrain_val_mse": float(best)}
++
++
+ def train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg=C.DL_CONFIG, seed=C.SEED):
+     cfg = {**cfg, **cfg.get("model_overrides", {}).get(name, {})}    # per-model settings, if any
+     set_seed(seed)
+     model = MODELS[name](Xtr.shape[1], n_classes, dropout=cfg["dropout"]).to(DEVICE)
++    if cfg.get("pretrain"):
++        model.pretrain_info = pretrain(model, Xtr, Xva, cfg["pretrain"], cfg)
+     if cfg.get("no_decay_norm_bias", False):
+         groups = [{"params": [p for p in model.parameters() if p.ndim >= 2], "weight_decay": cfg["weight_decay"]},
+                   {"params": [p for p in model.parameters() if p.ndim < 2], "weight_decay": 0.0}]
+@@ -268,11 +338,11 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
+         if n_seeds == 1:
+             model, val_f1, epoch = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg, seed=C.SEED + test)
+             logits_va, logits = predict_logits(model, Xva), predict_logits(model, Xte)
+-            extra = {}
++            extra = dict(getattr(model, "pretrain_info", {}))
+             del model
+         else:
+             # seed ensemble: member 0 uses the single-model seed; average the members' probabilities
+-            p_va, p_te, epochs, f1_members = [], [], [], []
++            p_va, p_te, epochs, f1_members, pre_mse = [], [], [], [], []
+             for k in range(n_seeds):
+                 model, _, ep = train_model(name, Xtr, ytr, Xva, yva, n_classes, cfg,
+                                            seed=C.SEED + test + 1000 * k)
+@@ -280,12 +350,16 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
+                 p_va.append(E.apply_temperature(lv, 1.0)); p_te.append(E.apply_temperature(lt, 1.0))
+                 epochs.append(int(ep))
+                 f1_members.append(float(f1_score(y[te], lt.argmax(1), average="macro")))
++                if hasattr(model, "pretrain_info"):
++                    pre_mse.append(model.pretrain_info["pretrain_val_mse"])
+                 del model
+             logits_va = E.proba_to_logits(np.mean(p_va, axis=0))
+             logits = E.proba_to_logits(np.mean(p_te, axis=0))
+             val_f1 = f1_score(y[va], logits_va.argmax(1), average="macro")
+             epoch = float(np.mean(epochs))
+             extra = {"best_epoch_per_seed": epochs, "test_macro_f1_per_seed": f1_members}
++            if pre_mse:
++                extra["pretrain_val_mse"] = float(np.mean(pre_mse))
+         temp = E.fit_temperature(logits_va, y[va])
+         records.append({"subject": subj[te], "t_start": t_start[te], "y_true": y[te],
+                         "proba_raw": E.apply_temperature(logits, 1.0),
+@@ -294,7 +368,8 @@ def run_experiment(name, task, modality, data, cfg=C.DL_CONFIG, n_seeds=1):
+         infos.append({"test": int(test), "val": [int(v) for v in val], "best_epoch": epoch,
+                       "val_macro_f1": float(val_f1), "test_macro_f1": float(f1_te), "temperature": temp,
+                       **extra})
+-        print(f"    S{test:<2d} best_epoch={epoch:4.3g} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}")
++        pre = f" pretrain-MSE={extra['pretrain_val_mse']:.3f}" if "pretrain_val_mse" in extra else ""
++        print(f"    S{test:<2d} best_epoch={epoch:4.3g} val-F1={val_f1:.3f} test-F1={f1_te:.3f} T={temp:.2f}{pre}")
+         del Xtr, Xva, Xte
+         torch.cuda.empty_cache()
+     preds = E.save_predictions(records, save_name, task, modality)
+diff --git a/src/report.py b/src/report.py
+index c7f0dc4..52a5f1a 100644
+--- a/src/report.py
++++ b/src/report.py
+@@ -16,10 +16,10 @@ from . import preprocessing as P
+ 
+ NAMES = {"rf": "Random Forest", "xgb": "XGBoost", "svm": "SVM",
+          "bilstm": "BiLSTM", "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer",
+-         "conv_transformer": "Conv-Transformer"}
++         "conv_transformer": "Conv-Transformer", "conv_transformer_ssl": "Conv-Transformer (SSL)"}
+ FAMILY = {"rf": "classical", "xgb": "classical", "svm": "classical",
+           "bilstm": "deep", "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep",
+-          "conv_transformer": "deep"}
++          "conv_transformer": "deep", "conv_transformer_ssl": "deep"}
+ MAIN_MODALITIES = ["wrist", "chest", "combined", "late-fusion"]
+ 
+ 

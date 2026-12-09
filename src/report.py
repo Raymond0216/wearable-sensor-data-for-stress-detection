@@ -16,10 +16,10 @@ from . import preprocessing as P
 
 NAMES = {"rf": "Random Forest", "xgb": "XGBoost", "svm": "SVM",
          "bilstm": "BiLSTM", "cnn_bilstm": "1D-CNN+BiLSTM", "tcn": "TCN", "transformer": "Transformer",
-         "conv_transformer": "Conv-Transformer"}
+         "conv_transformer": "Conv-Transformer", "conv_transformer_ssl": "Conv-Transformer (SSL)"}
 FAMILY = {"rf": "classical", "xgb": "classical", "svm": "classical",
           "bilstm": "deep", "cnn_bilstm": "deep", "tcn": "deep", "transformer": "deep",
-          "conv_transformer": "deep"}
+          "conv_transformer": "deep", "conv_transformer_ssl": "deep"}
 MAIN_MODALITIES = ["wrist", "chest", "combined", "late-fusion"]
 
 

@@ -86,9 +86,17 @@ DL_CONFIG = {
     # Per-model overrides of the settings above. Models not listed here train exactly as before.
     #   warmup_epochs       linear learning-rate warm-up before the cosine decay
     #   no_decay_norm_bias  no weight decay on normalisation weights and biases
+    #   pretrain            self-supervised masked-reconstruction pre-training before the supervised
+    #                       training (training subjects of the fold only, no labels): number of
+    #                       epochs, learning rate, share of the window that is masked, and the
+    #                       length of a masked block in one-second tokens
     "model_overrides": {
         "conv_transformer": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
                              "no_decay_norm_bias": True},
+        # the same model and supervised settings, started from pre-trained weights
+        "conv_transformer_ssl": {"lr": 3e-4, "warmup_epochs": 5, "max_epochs": 100, "patience": 15,
+                                 "no_decay_norm_bias": True,
+                                 "pretrain": {"epochs": 30, "lr": 1e-3, "mask_ratio": 0.4, "span": 4}},
     },
 }
 
